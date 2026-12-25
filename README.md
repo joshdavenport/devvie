@@ -44,3 +44,7 @@ folder, which is how to try changes without touching real projects.
 `vendor/batatui` is [batatui](https://github.com/orhun/batatui) v0.1.0 (`148b86c`),
 unmodified apart from leaving out its `examples` and `tools`. It is vendored because Blood refuses it as
 a Git dependency: its demo `main` asks for whole-machine access.
+
+## Licence
+
+[MIT](LICENSE). batatui keeps its own MIT licence in `vendor/batatui/LICENSE`.
