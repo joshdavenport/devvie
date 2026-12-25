@@ -1,0 +1,42 @@
+namespace devvie
+
+/// Written to the config path on first run. Yours to edit from then on.
+pub const DEFAULT_CONFIG: str = r#"# devvie: what each project runs. Restart devvie after editing.
+#
+# Worktrees next to a project, named <folder>--<branch>, are found automatically
+# and get the same services.
+#
+# [[project.service]]  keeps running. Enter starts all of a project's services.
+# [[project.task]]     runs once and exits. Start it with its number key.
+#
+#   name, run   required
+#   dir         folder inside the project to run in
+#   ports       what it listens on. Starting it stops whatever else holds them,
+#               and it counts as up once all of them answer. "$NAME" takes the port
+#               from that variable's local URL in .env or .env.local.
+#   needs       services to start first
+#   confirm     asks before running, with this text
+#
+# List the service you open in the browser last: its log shows first and `o` opens it.
+
+# Servers running in these folders are listed even when devvie didn't start them.
+watch = ["~/Projects"]
+
+# An example to replace with your own.
+[[project]]
+path = "~/Projects/shop"
+[[project.service]]
+name = "db"
+run = "pnpm dev:db"
+ports = ["$DATABASE_URL"]
+[[project.service]]
+name = "web"
+run = "pnpm dev"
+ports = [3000]
+needs = ["db"]
+[[project.task]]
+name = "db:reset"
+run = "pnpm db:reset"
+needs = ["db"]
+confirm = "Clears the local database."
+"#

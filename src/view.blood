@@ -1,0 +1,207 @@
+namespace devvie
+
+priv fn dim() -> batatui.Style { batatui.fg(.DarkGray) }
+priv fn bold(c: batatui.Color) -> batatui.Style { batatui.Style { fg: c, add: batatui.BOLD } }
+
+/// Cuts `s` to `w` columns, marking the cut.
+priv fn fit(s: str, w: u64) -> str {
+    if batatui.width(s) <= w { return s.clone() }
+    let out = ""
+    let i: u64 = 0
+    while i < s.len() {
+        let end = std.text.next_grapheme(s,i)
+        if batatui.width(out)+batatui.width(s[i..end]) >= w { break }
+        out.push(s[i..end])
+        i = end
+    }
+    if w > 0 { out.push("…") }
+    out
+}
+priv fn mark(p: Phase, task: bool) -> batatui.Span {
+    match p {
+        .Up => batatui.span("●",batatui.fg(.Green))
+        .Starting | .Queued | .Stopping => batatui.span("◐",batatui.fg(.Yellow))
+        .Exited(code) => if task && code == 0 { batatui.span("✓",batatui.fg(.Green)) } else { batatui.span("✗",batatui.fg(.Red)) }
+        .Off => batatui.span("○",dim())
+    }
+}
+/// One mark for a whole checkout: trouble first, then change, then running.
+priv fn App.summary(app: App, c: Checkout) -> Phase {
+    let up: u64 = 0
+    let services: u64 = 0
+    let moving = false
+    for s in c.services {
+        if s.task { continue }
+        services += 1
+        let p = app.phase(s)
+        if p is .Exited(_) { return p }
+        if p == .Up { up += 1 }
+        if p == .Starting || p == .Queued || p == .Stopping { moving = true }
+    }
+    if moving || (up > 0 && up < services) { return .Starting }
+    if up > 0 { .Up } else { .Off }
+}
+priv fn port_list(ports: Vec<u64>) -> str { std.text.join([":$p" for p in ports]," ") }
+
+priv fn draw_row(app: App, row: Row, area: batatui.Rect, mut b: batatui.Buffer) {
+    let spans: Vec<batatui.Span> = []
+    let right = ""
+    match row {
+        .Checkout(i) => {
+            let c = app.checkouts[i].clone()
+            let state = app.summary(c)
+            // The address to open: the last running service's first port.
+            for s in c.services {
+                if s.task || s.ports.is_empty() { continue }
+                if app.live(s.id) is .Some(l) { if l.ports.contains(s.ports[0]) { right = ":${s.ports[0]}" } }
+            }
+            let room = if right.is_empty() { area.w } else { batatui.sub(area.w,right.len()+1) }
+            spans.push(mark(state,false))
+            // Filtering can hide the project a branch belongs to, so name it in full.
+            let nested = c.worktree && app.filter.is_empty()
+            spans.push(batatui.span(if nested { " └ " } else { " " },dim()))
+            let style = if state is .Off { batatui.Style {} } else { batatui.mods(batatui.BOLD) }
+            spans.push(batatui.span(fit(if nested { c.label } else { c.folder },batatui.sub(room,if nested { 4 } else { 2 })),style))
+        }
+        .Stray(i) => {
+            let s = app.strays[i].clone()
+            if !s.ports.is_empty() { right = ":${s.ports[0]}" }
+            spans.push(batatui.span("◆ ",batatui.fg(.Magenta)))
+            spans.push(batatui.plain(fit(basename(s.folder),batatui.sub(area.w,right.len()+4))))
+        }
+    }
+    b.label(area,right,.Right,batatui.fg(.Cyan))
+    batatui.rich(move spans).render(area,mut b)
+}
+priv fn draw_list(app: App, area: batatui.Rect, mut b: batatui.Buffer) {
+    let title = if app.filtering { " /${app.filter}▏" } else if app.filter.is_empty() { " Projects " } else { " /${app.filter} " }
+    let block = batatui.Block { title, kind: .Rounded, border_style: dim(), title_style: batatui.mods(batatui.BOLD) }
+    block.render(area,mut b)
+    let inner = block.inner(area)
+    let rows = app.rows()
+    if rows.is_empty() {
+        b.label(inner,if app.filter.is_empty() { "No projects found" } else { "nothing matches" },.Left,dim())
+        return
+    }
+    // The heading above strays takes a line of its own.
+    let lines: Vec<Option<u64>> = []
+    let headed = false
+    let at: u64 = 0
+    for i in 0..rows.len() {
+        if rows[i] is .Stray(_) { if !headed { headed = true; lines.push(.None) } }
+        if i == app.cursor { at = lines.len() }
+        lines.push(.Some(i))
+    }
+    let first = batatui.min(batatui.sub(at+1,inner.h/2),batatui.sub(lines.len(),inner.h))
+    for y in 0..batatui.min(inner.h,lines.len()-first) {
+        let r = inner.row(y)
+        if lines[first+y] is .Some(i) {
+            draw_row(app,rows[i],r,mut b)
+            if i == app.cursor { b.paint(r,batatui.Style { add: batatui.REVERSED }) }
+        } else { b.label(r,"started outside devvie",.Left,dim()) }
+    }
+}
+priv fn describe(app: App, s: Service) -> str {
+    match app.phase(s) {
+        .Off => ""
+        .Queued => "waiting"
+        .Starting => if s.task { "running" } else { "starting" }
+        .Stopping => "stopping"
+        .Up => if app.live(s.id) is .Some(l) { if s.task { "running" } else { "up ${l.elapsed}" } } else { "up" }
+        .Exited(code) => if s.task && code == 0 { "done" } else { "exited $code" }
+    }
+}
+priv fn draw_services(app: App, c: Checkout, area: batatui.Rect, mut b: batatui.Buffer) {
+    let block = batatui.Block { title: " ${c.folder} ", kind: .Rounded, border_style: dim(), title_style: batatui.mods(batatui.BOLD) }
+    block.render(area,mut b)
+    let inner = block.inner(area)
+    for i in 0..batatui.min(inner.h,c.services.len()) {
+        let s = c.services[i].clone()
+        let r = inner.row(i)
+        let cells = batatui.split(r,.Horizontal,[.Length(3),.Length(9),.Length(11),.Length(11),.Fill(1)],1)
+        let state = app.phase(s)
+        batatui.rich([batatui.span("${i+1} ",dim()),mark(state,s.task)]).render(cells[0],mut b)
+        b.label(cells[1],fit(s.name,cells[1].w),.Left,if state is .Off { batatui.Style {} } else { batatui.mods(batatui.BOLD) })
+        b.label(cells[2],describe(app,s),.Left,if state is .Exited(_) && mark(state,s.task).content == "✗" { batatui.fg(.Red) } else { dim() })
+        let ports = s.ports.clone()
+        if ports.is_empty() { if app.live(s.id) is .Some(l) { ports = l.ports.clone() } }
+        b.label(cells[3],fit(port_list(ports),cells[3].w),.Left,batatui.fg(.Cyan))
+        b.label(cells[4],fit(s.run,cells[4].w),.Left,dim())
+        if i == app.tab { b.paint(rect_from(r,4,9),batatui.Style { add: batatui.UNDERLINED }) }
+    }
+}
+priv fn rect_from(r: batatui.Rect, dx: u64, w: u64) -> batatui.Rect {
+    r.intersection(batatui.rect(r.x+dx,r.y,w,r.h))
+}
+priv fn draw_log(app: App, area: batatui.Rect, mut b: batatui.Buffer) {
+    let name = if app.shown() is .Some(s) { s.name.clone() } else { "" }
+    let title = if app.scroll > 0 { " $name log · scrolled, G for newest " } else { " $name log " }
+    let block = batatui.Block { title, kind: .Rounded, border_style: dim(), title_style: batatui.mods(batatui.BOLD) }
+    block.render(area,mut b)
+    let inner = block.inner(area)
+    if inner.empty() { return }
+    if app.log.is_empty() { b.label(inner,"No output yet",.Left,dim()); return }
+    // Enough lines to fill the view even if none of them wrap.
+    let keep = batatui.min(app.log.len(),inner.h+app.scroll)
+    let p = batatui.Paragraph { content: batatui.Text { lines: app.log.slice(app.log.len()-keep,app.log.len()) }, wrap: true }
+    p.scroll_y = batatui.sub(batatui.sub(p.line_count(inner.w),inner.h),app.scroll)
+    p.render(inner,mut b)
+}
+priv fn draw_stray(s: Stray, area: batatui.Rect, mut b: batatui.Buffer) {
+    let block = batatui.Block { title: " ${basename(s.folder)} ", kind: .Rounded, border_style: dim(), title_style: batatui.mods(batatui.BOLD) }
+    block.render(area,mut b)
+    let body = "Started outside devvie, so its output is wherever it was started.\n\nPorts    ${port_list(s.ports)}\nFolder   ${s.folder}\nProcess  ${s.pid}  ${s.command}\n\nx stops it, o opens it."
+    batatui.Paragraph { content: batatui.text(body), wrap: true }.render(block.inner(area),mut b)
+}
+/// The keys come first so a narrow terminal can't cut them off.
+priv fn question(app: App) -> str {
+    match app.ask {
+        .None => ""
+        .Quit => "l leave ${app.running_count()} running · s stop them and quit · esc cancel"
+        .StopAll => "y/n  Stop all ${app.running_count()} running?"
+        .StopStray { stray } => "y/n  Stop ${fit(stray.command,40)} in ${basename(stray.folder)}?"
+        .Run { id, warning } => "y/n  Run $id? $warning"
+        .Evict { ids: _, strays } => {
+            let who = ["${basename(s.folder)} on ${port_list(s.ports)}, ${fit(s.command,30)}" for s in strays]
+            "y/n  Stop what devvie didn't start? ${std.text.join(who,"; ")}"
+        }
+    }
+}
+pub fn App.draw(app: App, mut b: batatui.Buffer) {
+    let parts = batatui.split(b.area,.Vertical,[.Length(1),.Fill(1),.Length(1)],0)
+    let n = app.running_count()
+    let count = if n == 0 { "nothing running" } else { "$n running" }
+    if !app.strays.is_empty() { count.push(" · ${app.strays.len()} started elsewhere") }
+    batatui.rich([batatui.span(" devvie ",bold(.Red)),batatui.span(count,if n == 0 { dim() } else { batatui.fg(.Green) })]).render(parts[0],mut b)
+    b.label(parts[0],fit(app.notice,batatui.sub(parts[0].w,batatui.width(count)+12)),.Right,batatui.fg(.Yellow))
+    let side = batatui.min(batatui.max(parts[1].w*3/10,26),42)
+    let cols = batatui.split(parts[1],.Horizontal,[.Length(side),.Fill(1)],0)
+    draw_list(app,cols[0],mut b)
+    if app.selected() is .Some(row) {
+        match row {
+            .Checkout(i) => {
+                let c = app.checkouts[i].clone()
+                let right = batatui.split(cols[1],.Vertical,[.Length(c.services.len()+2),.Fill(1)],0)
+                draw_services(app,c,right[0],mut b)
+                draw_log(app,right[1],mut b)
+            }
+            .Stray(i) => draw_stray(app.strays[i],cols[1],mut b)
+        }
+    }
+    let foot = parts[2]
+    if app.closing { b.label(foot," Stopping everything…",.Left,batatui.fg(.Yellow)); return }
+    let q = question(app)
+    if !q.is_empty() {
+        b.paint(foot,batatui.Style { fg: .Black, bg: .Yellow })
+        b.label(foot,fit(" $q",foot.w),.Left,bold(.Black))
+        return
+    }
+    let hints = [("⏎","start/stop"),("1-9","one"),("x","stop"),("r","restart"),("o","open"),("tab","log"),("q","quit"),
+        ("/","filter"),("X","stop all"),("u/d","scroll log"),("y","copy log")]
+    let spans: Vec<batatui.Span> = []
+    for (key,what) in hints {
+        spans.push(batatui.span(" $key",batatui.mods(batatui.BOLD)))
+        spans.push(batatui.span(" $what",dim()))
+    }
+    batatui.rich(move spans).render(foot,mut b)
+}

@@ -1,0 +1,65 @@
+namespace devvie
+
+priv const SAMPLE: str = r#"    1     0 10-00:00:00 /sbin/launchd
+  100     1    01:02 /bin/zsh -c launch() {} devvie-run site--feat.web /x /x/web pnpm dev
+  101   100    01:01 node /opt/pnpm dev
+  102   101    01:00 node astro dev
+  200     1    09:00 -zsh
+  201   200    08:00 pnpm dev:db
+  202   201    08:00 sh -c tsx scripts/dev-db.ts
+  203   202    08:00 turso dev --db-file local.db
+  300     1    09:00 rapportd
+  400   200    00:01 /bin/zsh -c ps | grep devvie-run | head
+@listen
+p102
+f9
+n127.0.0.1:4321
+f10
+n[::1]:4321
+p203
+f3
+n*:8080
+p300
+f3
+n*:49745
+@folders
+p102
+fcwd
+n/x/web
+p203
+fcwd
+n/sites/shop
+p300
+fcwd
+n/
+"#
+
+test "a scan finds tagged services with the ports of their whole tree" {
+    let lives = parse_scan(SAMPLE,7).lives()
+    assert lives.len() == 1
+    assert lives[0].id == "site--feat.web"
+    assert lives[0].pids == [100,101,102]
+    assert lives[0].ports == [4321]
+}
+test "a stray is stopped from its runner, never from the shell above it" {
+    let s = parse_scan(SAMPLE,7)
+    let strays = s.strays(s.lives(),["/sites"])
+    assert strays.len() == 1
+    assert strays[0].pid == 201
+    assert strays[0].pids == [201,202,203]
+    assert strays[0].ports == [8080]
+    assert s.strays(s.lives(),["/site"]).is_empty()
+}
+test "logs keep colour and drop cursor control" {
+    let lines = log_lines("\x1b[2J\x1b[31mred\x1b[39m ok\r\n10%\r20%\n\x1b]0;title\x07end")
+    assert lines.len() == 3
+    assert lines[0].spans[0].content == "red"
+    assert lines[0].spans[0].style.fg == .Red
+    assert lines[0].spans[1].style.fg == .Inherit
+    assert lines[1].spans[0].content == "20%"
+    assert lines[2].spans[0].content == "end"
+    assert sgr(batatui.Style {},"1;38;5;208").fg == .Indexed(208)
+}
+test "a scan recognises what the launcher really runs" {
+    assert tag_of("/bin/zsh -c $LAUNCHER $TAG shop.web /s/shop") == .Some("shop.web")
+}

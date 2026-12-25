@@ -1,0 +1,451 @@
+namespace devvie
+
+// State and decisions. Nothing here touches the system: each action queues an
+// Effect, which main.blood carries out.
+
+pub enum Effect {
+    Spawn { service: Service, root: str }
+    Signal { pids: Vec<u64>, force: bool }
+    Browse { url: str }
+    CopyLog { id: str }
+}
+@derive(Copy, Eq)
+pub enum Phase { Off, Queued, Starting, Up, Stopping, Exited(u64) }
+
+/// Something asked to stop. It stays until a later scan shows its processes gone.
+pub struct Stopping {
+    pub id: str
+    pub label: str
+    pub targets: Vec<Proc>
+    pub since: u64
+    pub forced: bool = false
+}
+priv struct Launch { id: str, at: u64 }
+
+pub enum Ask {
+    None
+    /// Start `ids`, which means stopping servers devvie didn't start.
+    Evict { ids: Vec<str>, strays: Vec<Stray> }
+    StopStray { stray: Stray }
+    Run { id: str, warning: str }
+    StopAll
+    Quit
+}
+@derive(Copy, Eq)
+pub enum Row { Checkout(u64), Stray(u64) }
+
+/// How long a server gets to close by itself before it is killed.
+pub const GRACE_NS: u64 = 6000000000
+priv const LAUNCH_NS: u64 = 5000000000
+
+pub struct App {
+    pub checkouts: Vec<Checkout> = []
+    pub watch: Vec<str> = []
+    pub snap: Snapshot = Snapshot {}
+    pub lives: Vec<Live> = []
+    pub strays: Vec<Stray> = []
+    /// Services waiting for a port to clear or for what they need.
+    pub queue: Vec<str> = []
+    pub launches: Vec<Launch> = []
+    pub stopping: Vec<Stopping> = []
+    pub effects: Vec<Effect> = []
+    pub cursor: u64 = 0
+    /// Which service of the selected checkout the log shows.
+    pub tab: u64 = 0
+    pub filter: str = ""
+    pub filtering: bool = false
+    pub ask: Ask = .None
+    pub notice: str = ""
+    pub log: Vec<batatui.Line> = []
+    /// Rows scrolled up from the newest output.
+    pub scroll: u64 = 0
+    pub closing: bool = false
+    pub quit: bool = false
+}
+
+pub fn App.service(app: App, id: str) -> Option<Service> {
+    for c in app.checkouts { for s in c.services { if s.id == id { return .Some(s.clone()) } } }
+    .None
+}
+priv fn App.root_of(app: App, id: str) -> str {
+    for c in app.checkouts { for s in c.services { if s.id == id { return c.root.clone() } } }
+    ""
+}
+pub fn App.live(app: App, id: str) -> Option<Live> {
+    for l in app.lives { if l.id == id { return .Some(l.clone()) } }
+    .None
+}
+priv fn App.launching(app: App, id: str) -> bool {
+    for l in app.launches { if l.id == id { return true } }
+    false
+}
+priv fn App.is_stopping(app: App, id: str) -> bool {
+    for s in app.stopping { if s.id == id { return true } }
+    false
+}
+pub fn App.phase(app: App, s: Service) -> Phase {
+    if app.is_stopping(s.id) { return .Stopping }
+    if app.live(s.id) is .Some(l) {
+        for p in s.ports { if !l.ports.contains(p) { return .Starting } }
+        return .Up
+    }
+    if app.launching(s.id) { return .Starting }
+    if app.queue.contains(s.id) { return .Queued }
+    if app.snap.exits.lookup(s.id) is .Some(code) { return .Exited(code) }
+    .Off
+}
+/// Running, or on its way to running.
+priv fn App.active(app: App, s: Service) -> bool {
+    match app.phase(s) { .Up | .Starting | .Queued => true, .Stopping => app.queue.contains(s.id), .Off | .Exited(_) => false }
+}
+pub fn App.running_count(app: App) -> u64 {
+    let n: u64 = 0
+    for l in app.lives { if !app.is_stopping(l.id) { n += 1 } }
+    n
+}
+/// True while something is about to change, so scans should come quickly.
+pub fn App.busy(app: App) -> bool {
+    if !app.queue.is_empty() || !app.launches.is_empty() || !app.stopping.is_empty() { return true }
+    for l in app.lives {
+        if app.service(l.id) is .Some(s) { if app.phase(s) == .Starting || s.task { return true } }
+    }
+    false
+}
+
+pub fn App.rows(app: App) -> Vec<Row> {
+    let out: Vec<Row> = []
+    let want = std.text.lower(app.filter)
+    for i in 0..app.checkouts.len() {
+        if want.is_empty() || std.text.lower(app.checkouts[i].folder).contains(want) { out.push(.Checkout(i)) }
+    }
+    for i in 0..app.strays.len() {
+        if want.is_empty() || std.text.lower(app.strays[i].folder).contains(want) { out.push(.Stray(i)) }
+    }
+    out
+}
+pub fn App.selected(app: App) -> Option<Row> {
+    let rows = app.rows()
+    if app.cursor < rows.len() { .Some(rows[app.cursor]) } else { .None }
+}
+pub fn App.checkout(app: App) -> Option<Checkout> {
+    if app.selected() is .Some(row) { if row is .Checkout(i) { return .Some(app.checkouts[i].clone()) } }
+    .None
+}
+/// The service whose log is on screen.
+pub fn App.shown(app: App) -> Option<Service> {
+    if app.checkout() is .Some(c) { if app.tab < c.services.len() { return .Some(c.services[app.tab].clone()) } }
+    .None
+}
+/// Shows the last long-running service, which is the one opened in a browser.
+priv fn App.reset_tab(mut app: App) {
+    app.scroll = 0
+    app.tab = 0
+    if app.checkout() is .Some(c) {
+        for i in 0..c.services.len() { if !c.services[i].task { app.tab = i } }
+    }
+}
+pub fn App.move_to(mut app: App, at: u64) {
+    app.cursor = batatui.min(at,batatui.sub(app.rows().len(),1))
+    app.reset_tab()
+}
+
+/// Stops one service. Processes that join its tree later are caught by the next scan.
+priv fn App.stop(mut app: App, id: str, now: u64) {
+    app.queue.retain { q => q != id }
+    if app.is_stopping(id) { return }
+    let targets: Vec<Proc> = []
+    let pids: Vec<u64> = []
+    if app.live(id) is .Some(l) {
+        for pid in l.pids { if app.snap.proc(pid) is .Some(p) { targets.push(p.clone()); pids.push(pid) } }
+    } else if !app.launching(id) { return }
+    if !pids.is_empty() { app.effects.push(.Signal { pids, force: false }) }
+    app.launches.retain { l => l.id != id }
+    app.stopping.push(Stopping { id: id.clone(), label: id.clone(), targets, since: now })
+}
+priv fn App.stop_stray(mut app: App, s: Stray, now: u64) {
+    let targets: Vec<Proc> = []
+    for pid in s.pids { if app.snap.proc(pid) is .Some(p) { targets.push(p.clone()) } }
+    app.effects.push(.Signal { pids: s.pids.clone(), force: false })
+    app.stopping.push(Stopping { id: "", label: basename(s.folder), targets, since: now })
+}
+/// `ids` plus everything they need, without what already runs.
+priv fn App.wanted(app: App, ids: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    let todo = ids.clone()
+    let i: u64 = 0
+    while i < todo.len() {
+        if app.service(todo[i]) is .Some(s) {
+            for n in s.needs { if !todo.contains(n) { todo.push(n.clone()) } }
+        }
+        i += 1
+    }
+    for id in todo {
+        if app.service(id) is .Some(s) { if !app.active(s) { out.push(id.clone()) } }
+    }
+    out
+}
+priv fn overlaps(a: Vec<u64>, b: Vec<u64>) -> bool {
+    for x in a { if b.contains(x) { return true } }
+    false
+}
+/// Services that hold, or will hold, one of `ports`, and the ones relying on them.
+priv fn App.rivals(app: App, ports: Vec<u64>, keep: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for c in app.checkouts {
+        for s in c.services {
+            if keep.contains(s.id) || !app.active(s) { continue }
+            let held = s.ports.clone()
+            if app.live(s.id) is .Some(l) { for p in l.ports { held.push(p) } }
+            if overlaps(held,ports) { out.push(s.id.clone()) }
+        }
+        for s in c.services {
+            if out.contains(s.id) || keep.contains(s.id) || !app.active(s) { continue }
+            for n in s.needs { if out.contains(n) { out.push(s.id.clone()); break } }
+        }
+    }
+    out
+}
+/// Starts `ids`, first stopping whatever is in the way. Servers devvie didn't
+/// start are only stopped after asking.
+pub fn App.start(mut app: App, ids: Vec<str>, now: u64, evict: bool) {
+    let wanted = app.wanted(ids)
+    if wanted.is_empty() { return }
+    let ports: Vec<u64> = []
+    for id in wanted { if app.service(id) is .Some(s) { for p in s.ports { ports.push(p) } } }
+    let blockers: Vec<Stray> = []
+    let ours: Vec<u64> = []
+    for l in app.lives { for pid in l.pids { ours.push(pid) } }
+    for s in app.stopping { for t in s.targets { ours.push(t.pid) } }
+    for port in ports {
+        if app.snap.holder(port) is .Some(h) {
+            let known = ours.contains(h.pid)
+            for pid in h.pids { if ours.contains(pid) { known = true } }
+            for b in blockers { if b.pid == h.pid { known = true } }
+            if !known { blockers.push(h.clone()) }
+        }
+    }
+    if !blockers.is_empty() && !evict {
+        app.ask = .Evict { ids: ids.clone(), strays: blockers }
+        return
+    }
+    for b in blockers { app.stop_stray(b,now) }
+    let rivals = app.rivals(ports,wanted)
+    for id in rivals { app.stop(id,now) }
+    let from: Vec<str> = []
+    for c in app.checkouts {
+        for s in c.services { if rivals.contains(s.id) && !from.contains(c.label) { from.push(c.label.clone()) } }
+    }
+    app.notice = if from.is_empty() { "" } else { "Freed its ports from ${std.text.join(from,", ")}" }
+    for id in wanted {
+        app.queue.push(id.clone())
+        let _ = app.snap.exits.shift_remove(id)
+    }
+    app.advance(now)
+}
+/// Launches every queued service whose ports are free and whose needs are up.
+priv fn App.advance(mut app: App, now: u64) {
+    let waiting: Vec<str> = []
+    let pending = std.mem.take(mut app.queue)
+    for id in pending {
+        let found = app.service(id)
+        if found is .Some(s) {
+            let ready = !app.is_stopping(id)
+            for x in app.snap.listeners { if s.ports.contains(x.port) { ready = false } }
+            let lost = ""
+            for n in s.needs {
+                if app.service(n) is .Some(need) {
+                    let phase = app.phase(need)
+                    if phase != .Up { ready = false }
+                    if (phase is .Off | .Exited(_)) && !pending.contains(n) { lost = need.name.clone() }
+                }
+            }
+            if !lost.is_empty() {
+                app.notice = "${s.id} not started: $lost isn't running"
+                continue
+            }
+            if !ready { waiting.push(id.clone()); continue }
+            app.effects.push(.Spawn { service: s.clone(), root: app.root_of(id) })
+            app.launches.push(Launch { id: id.clone(), at: now })
+        }
+    }
+    app.queue = waiting
+}
+/// Takes in a new scan and carries on whatever was waiting for it.
+pub fn App.observe(mut app: App, move snap: Snapshot, now: u64) {
+    // A service since removed from the config has no row, so it shows as a stray.
+    let lives = snap.lives()
+    lives.retain { l => app.service(l.id).is_some() }
+    app.lives = lives
+    app.snap = move snap
+    let strays = app.snap.strays(app.lives,app.watch)
+    // A service being stopped can lose its tagged shell before its children exit.
+    strays.retain { s =>
+        let leaving = false
+        for x in app.stopping { for t in x.targets { if t.pid == s.pid { leaving = true } } }
+        !leaving
+    }
+    app.strays = strays
+    let launches: Vec<Launch> = []
+    for l in app.launches {
+        let settled = app.snap.taken > l.at && (app.live(l.id).is_some() || app.snap.exits.contains(l.id))
+        if settled { continue }
+        if now > l.at+LAUNCH_NS { app.notice = "${l.id} did not start"; continue }
+        // An older scan can still carry the previous run's exit code.
+        if app.snap.taken <= l.at { let _ = app.snap.exits.shift_remove(l.id) }
+        launches.push(l.clone())
+    }
+    app.launches = launches
+    let left: Vec<Stopping> = []
+    for old in app.stopping {
+        let s = old.clone()
+        let fresh: Vec<u64> = []
+        if app.live(s.id) is .Some(l) {
+            for pid in l.pids {
+                let known = false
+                for t in s.targets { if t.pid == pid { known = true } }
+                if !known { if app.snap.proc(pid) is .Some(p) { s.targets.push(p.clone()); fresh.push(pid) } }
+            }
+        }
+        if !fresh.is_empty() { app.effects.push(.Signal { pids: fresh, force: s.forced }) }
+        // Matching the command too means a reused PID is never signalled.
+        let alive: Vec<Proc> = []
+        for t in s.targets { if app.snap.proc(t.pid) is .Some(p) { if p.command == t.command { alive.push(t.clone()) } } }
+        if alive.is_empty() && app.snap.taken > s.since { continue }
+        if !alive.is_empty() && !s.forced && now > s.since+GRACE_NS {
+            s.forced = true
+            app.effects.push(.Signal { pids: [t.pid for t in alive], force: true })
+        }
+        s.targets = alive
+        left.push(move s)
+    }
+    app.stopping = left
+    app.cursor = batatui.min(app.cursor,batatui.sub(app.rows().len(),1))
+    app.advance(now)
+    if app.closing && app.stopping.is_empty() { app.quit = true }
+}
+
+priv fn App.toggle_checkout(mut app: App, now: u64) {
+    if app.checkout() is .Some(c) {
+        let off: Vec<str> = []
+        let on: Vec<str> = []
+        for s in c.services {
+            if s.task { continue }
+            if app.active(s) { on.push(s.id.clone()) } else { off.push(s.id.clone()) }
+        }
+        if off.is_empty() { for id in on { app.stop(id,now) } } else { app.start(off,now,false) }
+    }
+}
+priv fn App.toggle_service(mut app: App, i: u64, now: u64) {
+    if app.checkout() is .Some(c) {
+        if i >= c.services.len() { return }
+        let s = c.services[i].clone()
+        app.tab = i
+        app.scroll = 0
+        if app.active(s) { app.stop(s.id,now); return }
+        if s.confirm.is_empty() { app.start([s.id.clone()],now,false) }
+        else { app.ask = .Run { id: s.id.clone(), warning: s.confirm.clone() } }
+    }
+}
+priv fn App.stop_selected(mut app: App, now: u64) {
+    if app.selected() is .Some(row) {
+        match row {
+            .Checkout(i) => { for s in app.checkouts[i].services.clone() { app.stop(s.id,now) } }
+            .Stray(i) => app.ask = .StopStray { stray: app.strays[i].clone() }
+        }
+    }
+}
+priv fn App.restart(mut app: App, now: u64) {
+    if app.shown() is .Some(s) {
+        if s.task || !app.active(s) { app.notice = "${s.id} isn't running"; return }
+        app.stop(s.id,now)
+        app.queue.push(s.id.clone())
+    }
+}
+pub fn App.stop_all(mut app: App, now: u64) {
+    app.queue.clear()
+    for l in app.lives.clone() { app.stop(l.id,now) }
+    for l in app.launches.clone() { app.stop(l.id,now) }
+}
+priv fn App.browse(mut app: App) {
+    let ports: Vec<u64> = []
+    if app.selected() is .Some(row) {
+        match row {
+            .Checkout(_) => { if app.shown() is .Some(s) {
+                ports = s.ports.clone()
+                if app.live(s.id) is .Some(l) { if ports.is_empty() { ports = l.ports.clone() } }
+            } }
+            .Stray(i) => ports = app.strays[i].ports.clone()
+        }
+    }
+    if ports.is_empty() { app.notice = "No port to open"; return }
+    app.effects.push(.Browse { url: "http://localhost:${ports[0]}" })
+}
+priv fn App.answer(mut app: App, key: str, now: u64) {
+    let yes = key == "y" || key == "\r" || key == "\n"
+    let ask = std.mem.replace(mut app.ask,.None)
+    match move ask {
+        .None => {}
+        .Quit => {
+            if key == "l" || yes { app.quit = true }
+            if key == "s" { app.closing = true; app.stop_all(now); if app.stopping.is_empty() { app.quit = true } }
+        }
+        .StopAll => { if yes { app.stop_all(now) } }
+        .Evict { ids, strays: _ } => { if yes { app.start(ids,now,true) } }
+        .StopStray { stray } => { if yes { app.stop_stray(stray,now) } }
+        .Run { id, warning: _ } => { if yes { app.start([id],now,false) } }
+    }
+}
+priv fn App.type_filter(mut app: App, key: str) {
+    match key {
+        "\r" | "\n" | "\x1b[A" | "\x1b[B" => app.filtering = false
+        "\x1b" => { app.filtering = false; app.filter = "" }
+        "\x7f" | "\x08" => app.filter = app.filter[0..app.filter.floor_char_boundary(batatui.sub(app.filter.len(),1))].clone()
+        _ if key.byte(0) >= 32 => app.filter.push(key)
+        _ => {}
+    }
+    app.move_to(0)
+}
+pub fn App.key(mut app: App, key: str, now: u64) {
+    if key.is_empty() || app.closing { return }
+    if !(app.ask is .None) { app.answer(key,now); return }
+    if app.filtering { app.type_filter(key); return }
+    app.notice = ""
+    match key {
+        "q" => { if app.running_count() == 0 && app.queue.is_empty() && app.launches.is_empty() { app.quit = true } else { app.ask = .Quit } }
+        "\x1b" => { app.filter = ""; app.move_to(app.cursor) }
+        "/" => { app.filter = ""; app.filtering = true; app.move_to(0) }
+        "j" | "\x1b[B" => app.move_to(app.cursor+1)
+        "k" | "\x1b[A" => app.move_to(batatui.sub(app.cursor,1))
+        "\r" | "\n" | " " => app.toggle_checkout(now)
+        "\t" => { if app.checkout() is .Some(c) { app.tab = (app.tab+1)%batatui.max(1,c.services.len()); app.scroll = 0 } }
+        "r" => app.restart(now)
+        "x" => app.stop_selected(now)
+        "X" => { if app.running_count() > 0 { app.ask = .StopAll } }
+        "o" => app.browse()
+        "y" => { if app.shown() is .Some(s) { app.effects.push(.CopyLog { id: s.id.clone() }) } }
+        "u" | "\x1b[5~" => app.scroll += 10
+        "d" | "\x1b[6~" => app.scroll = batatui.sub(app.scroll,10)
+        "G" | "\x1b[F" => app.scroll = 0
+        _ => {
+            if key.len() == 1 && key.byte(0) >= 49 && key.byte(0) <= 57 { app.toggle_service(key.byte(0).to_u64()-49,now) }
+        }
+    }
+}
+/// Takes in the current set of worktrees, keeping the selection on the same one.
+pub fn App.refresh(mut app: App, move checkouts: Vec<Checkout>) {
+    let was = if app.checkout() is .Some(c) { c.root.clone() } else { "" }
+    // A worktree can be deleted while its server runs. Keep it until that stops.
+    for old in app.checkouts {
+        let kept = false
+        for c in checkouts { if c.root == old.root { kept = true } }
+        let running = false
+        for s in old.services { if app.active(s) { running = true } }
+        if !kept && running { checkouts.push(old.clone()) }
+    }
+    app.checkouts = move checkouts
+    let rows = app.rows()
+    for i in 0..rows.len() {
+        if rows[i] is .Checkout(n) { if app.checkouts[n].root == was { app.cursor = i } }
+    }
+    app.cursor = batatui.min(app.cursor,batatui.sub(rows.len(),1))
+}

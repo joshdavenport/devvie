@@ -1,0 +1,180 @@
+namespace devvie
+
+// What is running is read from the operating system every time, never from saved
+// PIDs. A service started here carries `devvie-run <id>` in its command line, so
+// a new devvie finds what an earlier one left running.
+
+pub const TAG: str = "devvie-run"
+/// How every launcher's command line begins. Requiring it keeps a shell command
+/// that merely mentions the tag from counting as a service.
+pub const LAUNCH_START: str = "/bin/zsh -c launch() {"
+
+pub struct Proc { pub pid: u64, pub parent: u64, pub elapsed: str, pub command: str }
+@derive(Copy)
+pub struct Listener { pub pid: u64, pub port: u64 }
+pub struct Snapshot {
+    /// When the scan began. Anything done after this is not in it.
+    pub taken: u64 = 0
+    pub procs: Vec<Proc> = []
+    pub listeners: Vec<Listener> = []
+    /// Working directories of the listening processes.
+    pub folders: Map<u64,str> = Map.new()
+    /// Exit codes of services and tasks that ended by themselves, by id.
+    pub exits: Map<str,u64> = Map.new()
+}
+/// A running service that devvie started.
+pub struct Live { pub id: str, pub elapsed: str, pub pids: Vec<u64>, pub ports: Vec<u64> }
+/// A dev server started somewhere else, such as another pane or an agent.
+pub struct Stray { pub pid: u64, pub command: str, pub folder: str, pub pids: Vec<u64>, pub ports: Vec<u64> }
+
+/// Only this user's processes: the others can't be stopped from here anyway.
+pub const SCAN: str = r#"me=$(id -u)
+ps -xww -U "$me" -o pid=,ppid=,etime=,command=
+echo @listen
+found=$(lsof -nP -a -u "$me" -iTCP -sTCP:LISTEN -Fpn)
+echo "$found"
+echo @folders
+pids=$(echo "$found" | sed -n 's/^p//p' | paste -sd, -)
+[ -n "$pids" ] && lsof -a -d cwd -p "$pids" -Fpn
+exit 0"#
+
+/// Splits off the first space-separated word, ignoring leading spaces.
+priv fn word(s: str) -> (str,str) {
+    let start: u64 = 0
+    while start < s.len() && s.byte(start) == 32 { start += 1 }
+    let end = start
+    while end < s.len() && s.byte(end) != 32 { end += 1 }
+    (s[start..end].clone(),s[end..s.len()].clone())
+}
+priv fn proc_of(l: str) -> Option<Proc> {
+    let (pid,a) = word(l)
+    let (parent,b) = word(a)
+    let (elapsed,c) = word(b)
+    let id: u64 = std.num.parse_u64(pid) ?? 0
+    if id == 0 { return .None }
+    .Some(Proc { pid: id, parent: std.num.parse_u64(parent) ?? 0, elapsed, command: c.trim() })
+}
+pub fn parse_scan(text: str, taken: u64) -> Snapshot {
+    let snap = Snapshot { taken }
+    let section: u64 = 0
+    let pid: u64 = 0
+    for l in text.lines() {
+        if l == "@listen" { section = 1; continue }
+        if l == "@folders" { section = 2; continue }
+        if section == 0 {
+            if proc_of(l) is .Some(p) { snap.procs.push(p.clone()) }
+            continue
+        }
+        if l.starts_with("p") { pid = std.num.parse_u64(l[1..l.len()]) ?? 0 }
+        if !l.starts_with("n") { continue }
+        if section == 2 { snap.folders.insert(pid,l[1..l.len()].clone()); continue }
+        let parts = l.split(":")
+        let port: u64 = std.num.parse_u64(parts[parts.len()-1]) ?? 0
+        // One entry per port: IPv4 and IPv6 listeners report separately.
+        let seen = false
+        for x in snap.listeners { if x.pid == pid && x.port == port { seen = true } }
+        if port > 0 && !seen { snap.listeners.push(Listener { pid, port }) }
+    }
+    snap
+}
+pub fn Snapshot.proc(s: Snapshot, pid: u64) -> Option<Proc> {
+    for p in s.procs { if p.pid == pid { return .Some(p.clone()) } }
+    .None
+}
+/// `root` and everything below it.
+pub fn Snapshot.tree(s: Snapshot, root: u64) -> Vec<u64> {
+    let pids: Vec<u64> = [root]
+    let i: u64 = 0
+    while i < pids.len() {
+        let parent = pids[i]
+        for p in s.procs { if p.parent == parent && !pids.contains(p.pid) { pids.push(p.pid) } }
+        i += 1
+    }
+    pids
+}
+priv fn Snapshot.ports_of(s: Snapshot, pids: Vec<u64>) -> Vec<u64> {
+    let ports: Vec<u64> = []
+    for x in s.listeners { if pids.contains(x.pid) && !ports.contains(x.port) { ports.push(x.port) } }
+    ports.sort()
+    ports
+}
+priv fn tag_of(command: str) -> Option<str> {
+    if !command.starts_with(LAUNCH_START) { return .None }
+    let mark = " $TAG "
+    let at = command.find(mark) ?? command.len()
+    if at == command.len() { return .None }
+    let (id,_) = word(command[at+mark.len()..command.len()])
+    .Some(id)
+}
+pub fn Snapshot.lives(s: Snapshot) -> Vec<Live> {
+    let out: Vec<Live> = []
+    let tagged: Vec<u64> = []
+    for p in s.procs {
+        if tag_of(p.command) is .Some(id) {
+            tagged.push(p.pid)
+            // A forked subshell repeats its parent's command line for a moment.
+            if tagged.contains(p.parent) { continue }
+            let pids = s.tree(p.pid)
+            let ports = s.ports_of(pids)
+            out.push(Live { id: id.clone(), elapsed: p.elapsed.clone(), pids, ports })
+        }
+    }
+    out
+}
+/// Programs that make up a dev server, as opposed to the shell, terminal or agent above it.
+priv fn is_runtime(command: str) -> bool {
+    let (program,rest) = word(command)
+    let name = basename(program)
+    if name == "sh" { return rest.starts_with(" -c ") }
+    let names: Vec<str> = ["node","npm","pnpm","npx","yarn","bun","deno","turso","sqld","turbo","netlify","convex","esbuild","workerd"]
+    names.contains(name)
+}
+pub fn within(path: str, folder: str) -> bool { path == folder || path.starts_with("$folder/") }
+
+/// Dev servers under `watch` that devvie did not start, one per process tree.
+pub fn Snapshot.strays(s: Snapshot, lives: Vec<Live>, watch: Vec<str>) -> Vec<Stray> {
+    let ours: Vec<u64> = []
+    for l in lives { for pid in l.pids { ours.push(pid) } }
+    let out: Vec<Stray> = []
+    for x in s.listeners {
+        if ours.contains(x.pid) { continue }
+        let folder = s.folders.get(x.pid) ?? ""
+        let watched = false
+        for w in watch { if within(folder,w) { watched = true } }
+        if !watched { continue }
+        out = add_stray(s,move out,x.pid,folder)
+    }
+    out
+}
+priv fn add_stray(s: Snapshot, move out: Vec<Stray>, pid: u64, folder: str) -> Vec<Stray> {
+    for other in out { if other.pids.contains(pid) { return out } }
+    // Stopping only the listener can make its runner restart it, so climb to the runner.
+    let top = pid
+    let command = ""
+    if s.proc(pid) is .Some(p) { command = p.command.clone() }
+    loop {
+        let here = s.proc(top)
+        let parent: u64 = if here is .Some(p) { p.parent } else { 0 }
+        if parent <= 1 { break }
+        let above = s.proc(parent)
+        if above is .Some(p) {
+            if !is_runtime(p.command) { break }
+            top = parent
+            command = p.command.clone()
+        } else { break }
+    }
+    let pids = s.tree(top)
+    let ports = s.ports_of(pids)
+    out.push(Stray { pid: top, command, folder: folder.clone(), pids, ports })
+    out
+}
+/// Whoever listens on `port`, watched or not.
+pub fn Snapshot.holder(s: Snapshot, port: u64) -> Option<Stray> {
+    for x in s.listeners {
+        if x.port == port {
+            let found = add_stray(s,[],x.pid,s.folders.get(x.pid) ?? "")
+            return .Some(found[0].clone())
+        }
+    }
+    .None
+}

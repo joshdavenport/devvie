@@ -1,0 +1,22 @@
+namespace devvie
+
+test "ports come from numbers and local URLs only" {
+    let env = "# DATABASE_URL=http://127.0.0.1:1\nDATABASE_URL=\"http://127.0.0.1:8081\"\nREMOTE=libsql://db.turso.io:443\n"
+    assert local_port(env_value(env,"DATABASE_URL") ?? "") == .Some(8081)
+    assert local_port(env_value(env,"REMOTE") ?? "") == .None
+    assert env_value(env,"MISSING") == .None
+    assert local_port("3000") == .Some(3000)
+}
+test "worktrees share the project's services with their own ids and folders" {
+    let config = parse_config("[[project]]\npath='~/Sites/shop'\n[[project.service]]\nname='db'\nrun='pnpm dev:db'\nports=['$$DB']\n[[project.service]]\nname='web'\nrun='pnpm dev'\ndir='web'\nports=[4321]\nneeds=['db']","/me")?
+    let c = checkout_of(config.projects[0],"/me/Sites/shop--feat-pay","DB=http://localhost:8082")
+    assert c.label == "feat-pay" && c.worktree
+    assert c.services[0].ports == [8082]
+    assert c.services[1].id == "shop--feat-pay.web"
+    assert c.services[1].needs == ["shop--feat-pay.db"]
+    assert c.services[1].cwd == "/me/Sites/shop--feat-pay/web"
+}
+test "a need that names nothing is refused" {
+    let bad = try { parse_config("[[project]]\npath='/a'\n[[project.service]]\nname='web'\nrun='x'\nneeds=['db']","/me")?; "" } catch { BadConfig { msg } => msg }
+    assert bad.contains("unknown service `db`")
+}

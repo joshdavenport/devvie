@@ -1,0 +1,95 @@
+namespace devvie
+
+// Everything that touches processes and files.
+
+/// Runs a service in its checkout. It must begin as LAUNCH_START says. Arguments: the tag as `$0`, then id, checkout,
+/// folder, exit file, command. The id has to follow the tag; scans look for that.
+///
+/// fnm only switches Node version from a hook on `cd` in an interactive shell, so
+/// the checkout's version is chosen here. Output goes to a file, not a terminal,
+/// hence FORCE_COLOR.
+priv const LAUNCHER: str = r#"launch() {
+  cd "$1" || return 1
+  if [[ -e .nvmrc || -e .node-version ]] && command -v fnm >/dev/null; then
+    eval "$(fnm env --shell zsh)" && fnm use --log-level=error || return 1
+  fi
+  cd "$2" || return 1
+  export FORCE_COLOR=1
+  print -r -- "$ $3"
+  eval "$3"
+}
+launch "$2" "$3" "$5"
+print $? > "$4"
+"#
+
+pub struct Paths { pub config: str, pub state: str }
+pub fn Paths.log(p: Paths, id: str) -> str { "${p.state}/$id.log" }
+pub fn Paths.exit(p: Paths, id: str) -> str { "${p.state}/$id.exit" }
+
+priv fn silent() -> std.sys.SpawnOptions {
+    std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true }
+}
+priv fn run_quietly(program: str, move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command(program)
+    cmd.args = args
+    cmd.timeout_ns = 5000000000
+    let out = try { std.sys.Process.run_status(cmd)? } catch { std.sys.IoError { .. } => { return false } }
+    out.status == .Code { code: 0 }
+}
+/// Starts `s` in a session of its own, so it outlives devvie and its terminal.
+pub fn spawn(s: Service, root: str, paths: Paths) needs { std.sys.Process, std.sys.Fs } fails { std.sys.IoError } {
+    let exit = paths.exit(s.id)
+    std.sys.Fs.remove(exit) ?? ()
+    let cmd = std.sys.command("/bin/zsh")
+    cmd.args = ["-c",LAUNCHER,TAG,s.id.clone(),root.clone(),s.cwd.clone(),exit,s.run.clone()]
+    let options = std.sys.SpawnOptions { stdout: .File { path: paths.log(s.id) }, stderr: .MergeStdout, detached: true, ..silent() }
+    let child = std.sys.spawn_io(cmd,options)?
+    match std.sys.IoChild.detach(move child) {
+        .Ok(_) => {}
+        // Only Windows can refuse to let go of a child.
+        .Err(e) => { let std.sys.IoDetachError { child: kept, error } = move e; std.sys.IoChild.abort(move kept); fail error }
+    }
+}
+/// Carries out one effect. The answer is a message to show, or "".
+pub fn perform(e: Effect, paths: Paths) -> str needs { std.sys.Process, std.sys.Fs } {
+    match e {
+        .Spawn { service, root } => {
+            try { spawn(service,root,paths)?; "" } catch { std.sys.IoError { path, .. } => "Could not start ${service.id} ($path)" }
+        }
+        .Signal { pids, force } => {
+            // SIGTERM, not SIGINT: jobs a script backgrounds with `&` ignore SIGINT.
+            for pid in pids { std.sys.Process.kill(pid,if force { 9 } else { 15 }) ?? () }
+            ""
+        }
+        .Browse { url } => if run_quietly("open",[url.clone()]) { "Opened $url" } else { "Could not open $url" }
+        .CopyLog { id } => {
+            let done = run_quietly("/bin/sh",["-c","LC_ALL=en_US.UTF-8 pbcopy < \"$$1\"","sh",paths.log(id)])
+            if done { "Copied the $id log" } else { "Could not copy the $id log" }
+        }
+    }
+}
+/// Exit codes left by services that ended by themselves.
+pub fn read_exits(paths: Paths) -> Map<str,u64> needs { std.sys.Fs } {
+    let out: Map<str,u64> = Map.new()
+    for entry in std.sys.Fs.list(paths.state) ?? [] {
+        if !entry.name.ends_with(".exit") { continue }
+        let text = (std.sys.Fs.read_text("${paths.state}/${entry.name}") ?? "").trim()
+        // Empty while the launcher is still writing it.
+        if text.is_empty() { continue }
+        out.insert(entry.name[0..entry.name.len()-5].clone(),std.num.parse_u64(text) ?? 1)
+    }
+    out
+}
+/// The end of a log: enough for a few thousand lines.
+pub fn read_tail(path: str, size: u64) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let limit: u64 = 262144
+    let fd = std.sys.Fs.open(path,.Read)?
+    defer std.sys.Fs.close_quiet(move fd)
+    let bytes = std.bytes.Bytes.new()
+    let at = batatui.sub(size,limit)
+    let _ = std.sys.Fs.read_at(fd,at,limit,mut bytes)?
+    let text = std.text.from_utf8_lossy(bytes)
+    if at == 0 { return text }
+    let start = text.find("\n") ?? 0
+    text[start..text.len()].clone()
+}

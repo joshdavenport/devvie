@@ -1,0 +1,11 @@
+Package {
+    name: "devvie"
+    version: "0.1.0"
+    src: "src"
+    entry: "devvie.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "batatui", allow_ffi: true }
+        Dep { name: "toml", source: .Blood }
+    ]
+}

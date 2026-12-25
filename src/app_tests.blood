@@ -1,0 +1,181 @@
+namespace devvie
+
+priv const TWO: str = r#"
+[[project]]
+path = "/s/shop"
+[[project.service]]
+name = "db"
+run = "pnpm dev:db"
+ports = [8080]
+[[project.service]]
+name = "web"
+run = "pnpm dev"
+ports = [8888]
+needs = ["db"]
+[[project.task]]
+name = "seed"
+run = "pnpm db:seed"
+needs = ["db"]
+confirm = "Clears the database."
+"#
+priv fn shops() -> App fails { BadConfig } {
+    let spec = parse_config(TWO,"/me")?.projects[0].clone()
+    App { checkouts: [checkout_of(spec,"/s/shop",""),checkout_of(spec,"/s/shop--pay","")], watch: ["/s"], tab: 1 }
+}
+/// A scan in which each id runs as pid N, listening on its port.
+priv fn scan(running: Vec<(str,u64,u64)>, taken: u64) -> Snapshot {
+    let snap = Snapshot { taken }
+    for (id,pid,port) in running {
+        let tag = if id.is_empty() { "node server.js" } else { "$LAUNCH_START} devvie-run $id /s" }
+        snap.procs.push(Proc { pid, parent: 1, elapsed: "00:01", command: tag })
+        if port > 0 { snap.listeners.push(Listener { pid, port }) }
+        snap.folders.insert(pid,"/s/other")
+    }
+    snap
+}
+/// Effects since the last call, in short: `+id` starts, `-pid` stops, `!pid` kills.
+priv fn done(mut app: App) -> str {
+    let out: Vec<str> = []
+    for e in std.mem.take(mut app.effects) {
+        match e {
+            .Spawn { service, .. } => out.push("+${service.id}")
+            .Signal { pids, force } => { for p in pids { out.push(if force { "!$p" } else { "-$p" }) } }
+            .Browse { url } => out.push(url.clone())
+            .CopyLog { id } => out.push(id.clone())
+        }
+    }
+    std.text.join(out," ")
+}
+
+test "starting a project waits for its database before the web server" {
+    let app = shops()?
+    app.observe(scan([],1),1)
+    app.key("\r",2)
+    assert done(mut app) == "+shop.db"
+    app.observe(scan([("shop.db",10,0)],3),3)
+    assert done(mut app) == ""
+    assert app.phase(app.checkouts[0].services[0]) == .Starting
+    app.observe(scan([("shop.db",10,8080)],4),4)
+    assert done(mut app) == "+shop.web"
+    app.observe(scan([("shop.db",10,8080),("shop.web",11,8888)],5),5)
+    assert app.phase(app.checkouts[0].services[1]) == .Up
+    app.key("\r",6)
+    assert done(mut app) == "-10 -11"
+}
+test "starting a worktree swaps out the one holding its ports" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080),("shop.web",11,8888)],1),1)
+    app.key("j",2)
+    app.key("\r",2)
+    assert done(mut app) == "-10 -11"
+    assert app.notice == "Freed its ports from shop"
+    // The ports are not free until the old processes are gone.
+    app.observe(scan([("shop.db",10,8080)],3),3)
+    assert done(mut app) == ""
+    app.observe(scan([],4),4)
+    assert done(mut app) == "+shop--pay.db"
+}
+test "a scan begun before a stop does not count as proof of it" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080)],1),1)
+    app.key("1",5)
+    assert done(mut app) == "-10"
+    app.observe(scan([],4),6)
+    assert app.phase(app.checkouts[0].services[0]) == .Stopping
+    app.observe(scan([],7),7)
+    assert app.phase(app.checkouts[0].services[0]) == .Off
+}
+test "a server that ignores the stop is killed after the grace period, but not a reused pid" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080)],1),1)
+    app.key("x",2)
+    let _ = done(mut app)
+    app.observe(scan([("shop.db",10,8080)],3),GRACE_NS)
+    assert done(mut app) == ""
+    app.observe(scan([("",10,0)],4),GRACE_NS+3)
+    assert done(mut app) == ""
+    assert app.stopping.is_empty()
+    app.observe(scan([("shop.db",12,8080)],5),1)
+    app.key("x",2)
+    let _ = done(mut app)
+    app.observe(scan([("shop.db",12,8080)],6),GRACE_NS+3)
+    assert done(mut app) == "!12"
+}
+test "a server started elsewhere is stopped only after a yes" {
+    let app = shops()?
+    app.observe(scan([("",50,8080)],1),1)
+    assert app.strays.len() == 1
+    app.key("\r",2)
+    assert done(mut app) == ""
+    app.key("n",2)
+    assert app.queue.is_empty()
+    app.key("\r",2)
+    app.key("y",2)
+    assert done(mut app) == "-50"
+    app.observe(scan([],3),3)
+    assert done(mut app) == "+shop.db"
+}
+test "a web server whose database dies on start is dropped, not left waiting" {
+    let app = shops()?
+    app.observe(scan([],1),1)
+    app.key("\r",2)
+    let _ = done(mut app)
+    let snap = scan([],3)
+    snap.exits.insert("shop.db",1)
+    app.observe(move snap,3)
+    assert app.queue.is_empty()
+    assert app.phase(app.checkouts[0].services[0]) == .Exited(1)
+    assert app.notice.contains("db isn't running")
+}
+test "a destructive task asks first" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080)],1),1)
+    app.key("3",2)
+    assert done(mut app) == ""
+    app.key("y",2)
+    assert done(mut app) == "+shop.seed"
+}
+test "restart stops, waits, then starts the same service" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080),("shop.web",11,8888)],1),1)
+    app.key("r",2)
+    assert done(mut app) == "-11"
+    app.observe(scan([("shop.db",10,8080)],3),3)
+    assert done(mut app) == "+shop.web"
+}
+test "quitting offers to leave servers running or stop them first" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080)],1),1)
+    app.key("q",2)
+    assert !app.quit
+    app.key("s",2)
+    assert done(mut app) == "-10" && !app.quit
+    app.observe(scan([],3),3)
+    assert app.quit
+}
+test "the starter config is valid" {
+    assert parse_config(DEFAULT_CONFIG,"/me")?.projects.len() == 1
+}
+test "the screen shows state, ports and strays at small and large sizes" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080),("shop.web",11,8888),("",50,5000)],1),1)
+    app.log = log_lines("ready in 200ms\n")
+    let b = batatui.Buffer.new(batatui.rect(0,0,110,20))
+    app.draw(mut b)
+    let screen = b.plain()
+    assert screen.contains("2 running · 1 started elsewhere")
+    assert screen.contains("● shop") && screen.contains(":8888")
+    assert screen.contains("└ pay")
+    assert screen.contains("◆ other")
+    assert screen.contains("ready in 200ms")
+    for (w,h) in [(0u64,0u64),(1,1),(20,5),(40,10)] {
+        let small = batatui.Buffer.new(batatui.rect(0,0,w,h))
+        app.draw(mut small)
+    }
+}
+test "with nothing configured the list says so" {
+    let app = App { checkouts: [], watch: [] }
+    let b = batatui.Buffer.new(batatui.rect(0,0,80,10))
+    app.draw(mut b)
+    assert b.plain().contains("No projects found")
+}

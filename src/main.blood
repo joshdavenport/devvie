@@ -1,0 +1,160 @@
+namespace devvie
+
+priv const TICK_MS: i32 = 100
+priv const BUSY_SCAN_NS: u64 = 500000000
+priv const IDLE_SCAN_NS: u64 = 5000000000
+priv const DISCOVER_NS: u64 = 10000000000
+
+/// Runs scans in a child process so a slow `lsof` never delays a key press.
+priv struct Scanner {
+    child: Vec<std.sys.IoChild>
+    output: std.bytes.Bytes
+    began: u64 = 0
+    ended: u64 = 0
+}
+priv fn Scanner.begin(mut s: Scanner, now: u64) needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c",SCAN]
+    let options = std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }
+    s.output.clear()
+    s.began = now
+    s.child.push(std.sys.spawn_io(cmd,options)?)
+}
+/// Ends and reaps the scan process, if there is one.
+priv fn Scanner.finish(mut s: Scanner) needs { std.sys.Process } {
+    for c in move std.mem.take(mut s.child) { std.sys.IoChild.abort(move c) }
+}
+priv fn Scanner.close(move s: Scanner) needs { std.sys.Process } {
+    let Scanner { child, output: _, began: _, ended: _ } = move s
+    for c in move child { std.sys.IoChild.abort(move c) }
+}
+/// The finished scan's text, once. `.None` while it is still running.
+priv fn Scanner.poll(mut s: Scanner, now: u64) -> Option<str> needs { std.sys.Process } {
+    if s.child.is_empty() { return .None }
+    loop {
+        let n: u64 = try { s.child[0].read_stdout_within(mut s.output,0)? } catch {
+            std.sys.IoError { kind, .. } => {
+                if kind == .TimedOut { return .None }
+                0
+            }
+        }
+        if n == 0 { break }
+    }
+    s.finish()
+    s.ended = now
+    .Some(std.text.from_utf8_lossy(s.output))
+}
+
+priv fn read_keys(wait: i32) -> Option<Vec<batatui.Event>> needs { std.sys.Stdio, std.os.Libc } fails { std.sys.IoError } {
+    let ready = std.os.term_poll(0,std.os.POLLIN,wait)
+    if ready == 0 || ready == -std.os.EINTR { return .Some([]) }
+    let bytes = std.bytes.Bytes.new()
+    loop {
+        // The terminal went away. Services keep running.
+        if ready < 0 || std.sys.Stdio.read_in(mut bytes)? == 0 { return .None }
+        let input = std.text.from_utf8_lossy(bytes)
+        // An escape sequence can arrive in pieces.
+        let partial = input.ends_with("\x1b") || input.ends_with("\x1b[") || input.ends_with("\x1bO")
+        if !partial || std.os.term_poll(0,std.os.POLLIN,25) <= 0 { return .Some(batatui.decode_events(input)) }
+    }
+}
+priv fn load_log(mut app: App, paths: Paths, mut seen: str) needs { std.sys.Fs } {
+    let path = if app.shown() is .Some(s) { paths.log(s.id) } else { "" }
+    let size: u64 = 0
+    let stamp = path.clone()
+    if !path.is_empty() {
+        let found = try std.sys.Fs.stat(path)
+        if found is .Ok(st) {
+            size = st.len
+            stamp = "$path ${st.len} ${st.modified.ns}"
+        }
+    }
+    if stamp == seen { return }
+    seen = stamp
+    app.log = if size == 0 { [] } else { log_lines(read_tail(path,size) ?? "") }
+}
+
+priv fn run(config: Config, paths: Paths) needs { std.sys.Tty, std.sys.Stdio, std.sys.Clock, std.sys.Fs, std.sys.Process, std.os.Libc } fails { std.sys.IoError } {
+    // Processes report their real folder, so compare against real paths.
+    let watch = [std.sys.Fs.resolve(w) ?? w.clone() for w in config.watch]
+    let app = App { checkouts: discover(config), watch }
+    app.move_to(0)
+    let fd = std.os.from_raw(0)
+    defer { let _ = std.os.into_raw(move fd) }
+    let saved = std.sys.Tty.raw_mode(fd)?
+    defer { std.sys.Tty.restore(fd,saved) ?? () }
+    defer { std.sys.Stdio.write_out("\x1b[0m\x1b[?25h\x1b[?1049l") ?? () }
+    std.sys.Stdio.write_out("\x1b[?1049h\x1b[?25l")?
+    let term = batatui.Terminal {}
+    let scanner = Scanner { child: [], output: std.bytes.Bytes.new() }
+    defer Scanner.close(move scanner)
+    let discovered = std.sys.Clock.now()
+    let shown_log = "none"
+    loop {
+        let now = std.sys.Clock.now()
+        if scanner.child.is_empty() {
+            let pause = if app.busy() { BUSY_SCAN_NS } else { IDLE_SCAN_NS }
+            if scanner.began == 0 || now >= scanner.ended+pause { scanner.begin(now)? }
+        } else if scanner.poll(now) is .Some(text) {
+            let snap = parse_scan(text,scanner.began)
+            snap.exits = read_exits(paths)
+            app.observe(move snap,now)
+        }
+        if now > discovered+DISCOVER_NS {
+            discovered = now
+            app.refresh(discover(config))
+        }
+        for e in std.mem.take(mut app.effects) {
+            let said = perform(e,paths)
+            if !said.is_empty() { app.notice = said }
+        }
+        if app.quit { return }
+        load_log(mut app,paths,mut shown_log)
+        let size = std.sys.Tty.winsize(fd)?
+        let f = term.frame(batatui.rect(0,0,size.cols.to_u64(),size.rows.to_u64()))
+        app.draw(mut f.buffer)
+        std.sys.Stdio.write_out(term.flush(move f))?
+        let events = read_keys(TICK_MS)?
+        if events is .Some(keys) {
+            for event in keys {
+                if event is .Key(k) {
+                    // Ctrl+C asks, like q, so it can't orphan anything by surprise.
+                    app.key(if k == "\x03" { "q" } else { k.clone() },std.sys.Clock.now())
+                }
+            }
+        } else { return }
+    }
+}
+priv fn setup() -> (Config,Paths) needs { std.sys.Env, std.sys.Fs } fails { BadConfig, std.sys.IoError } {
+    let home = std.sys.Env.var("HOME") ?? "/"
+    let paths = Paths {
+        config: std.sys.Env.var("DEVVIE_CONFIG") ?? "$home/.config/devvie/config.toml"
+        state: std.sys.Env.var("DEVVIE_STATE") ?? "$home/.local/state/devvie"
+    }
+    std.sys.Fs.make_dir_all(paths.state)?
+    if !std.sys.Fs.exists(paths.config)? {
+        std.sys.Fs.make_dir_all(std.path.parent(paths.config) ?? "/")?
+        std.sys.write_text(paths.config,DEFAULT_CONFIG)?
+    }
+    let text = try { std.sys.Fs.read_text(paths.config)? } catch {
+        std.Malformed { .. } => { fail BadConfig { msg: "not UTF-8" } }
+        _ => ?
+    }
+    (parse_config(text,home)?,paths)
+}
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.os.Libc } {
+        try {
+            let (config,paths) = setup()?
+            if !std.sys.Stdio.is_tty(0) || !std.sys.Stdio.is_tty(1) {
+                std.sys.Stdio.eprintln("devvie needs a terminal")
+                return 1
+            }
+            run(config,paths)?
+            0
+        } catch {
+            BadConfig { msg } => { std.sys.Stdio.eprintln("devvie config: $msg"); 1 }
+            std.sys.IoError { path, .. } => { std.sys.Stdio.eprintln("devvie: terminal or file error $path"); 1 }
+        }
+    }
+}
