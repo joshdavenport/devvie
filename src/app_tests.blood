@@ -75,6 +75,40 @@ test "starting a worktree swaps out the one holding its ports" {
     app.observe(scan([],4),4)
     assert done(mut app) == "+shop--pay.db"
 }
+test "a stopped project shows how many of its ports are taken" {
+    let app = shops()?
+    let pay = app.checkouts[1].clone()
+    app.observe(scan([],1),1)
+    assert clash(pay.ports(),app.taken(pay.root)) == .Free
+    app.observe(scan([("shop.db",10,8080)],2),2)
+    assert clash(pay.ports(),app.taken(pay.root)) == .Partial
+    // The web server is starting: it doesn't listen yet, but it will.
+    app.observe(scan([("shop.db",10,8080),("shop.web",11,0)],3),3)
+    assert clash(pay.ports(),app.taken(pay.root)) == .Full
+    let b = batatui.Buffer.new(batatui.rect(0,0,110,20))
+    app.draw(mut b)
+    assert b.plain().contains("● └ pay")
+    // Servers devvie didn't start count too.
+    app.observe(scan([("",50,8888)],4),4)
+    assert clash(pay.ports(),app.taken(pay.root)) == .Partial
+}
+/// Everything drawn in red, under the title bar.
+priv fn reds(app: App) -> str {
+    let b = batatui.Buffer.new(batatui.rect(0,0,110,20))
+    app.draw(mut b)
+    let out = ""
+    for c in b.cells.slice(110,b.cells.len()) { if c.style.fg == .Red && c.symbol != " " { out.push(c.symbol) } }
+    out
+}
+test "the services panel shows which port is taken, but not a service's own" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080)],1),1)
+    assert reds(app) == "◐"
+    app.key("j",1)
+    assert reds(app) == "●:8080◐"
+    app.observe(scan([("shop--pay.db",10,8080),("",50,8888)],2),2)
+    assert reds(app) == "●●:8888"
+}
 test "a scan begun before a stop does not count as proof of it" {
     let app = shops()?
     app.observe(scan([("shop.db",10,8080)],1),1)

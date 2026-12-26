@@ -24,6 +24,9 @@ macOS. Projects that pin a Node version also need `fnm`.
   saved list of PIDs: every scan reads the process table (`src/scan.blood`).
 - **Servers started elsewhere are shown too**, if they run under a `watch`
   folder. devvie only stops those after asking.
+- **A red circle** on a stopped project means something already holds its ports;
+  half red means only some of them. Its services panel shows which ports in red.
+  Starting it still sorts that out.
 - **Node versions** come from the checkout's `.nvmrc` or `.node-version`, through fnm.
 - **Logs** are in `~/.local/state/devvie/<folder>.<service>.log`, overwritten on each start.
 

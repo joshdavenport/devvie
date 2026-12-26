@@ -25,6 +25,14 @@ priv fn mark(p: Phase, task: bool) -> batatui.Span {
         .Off => batatui.span("○",dim())
     }
 }
+/// Something stopped: red if starting it would clash over every port, half red if only some.
+priv fn off_mark(clash: Clash) -> batatui.Span {
+    match clash {
+        .Free => mark(.Off,false)
+        .Partial => batatui.span("◐",batatui.fg(.Red))
+        .Full => batatui.span("●",batatui.fg(.Red))
+    }
+}
 /// One mark for a whole checkout: trouble first, then change, then running.
 priv fn App.summary(app: App, c: Checkout) -> Phase {
     let up: u64 = 0
@@ -56,7 +64,7 @@ priv fn draw_row(app: App, row: Row, area: batatui.Rect, mut b: batatui.Buffer) 
                 if app.live(s.id) is .Some(l) { if l.ports.contains(s.ports[0]) { right = ":${s.ports[0]}" } }
             }
             let room = if right.is_empty() { area.w } else { batatui.sub(area.w,right.len()+1) }
-            spans.push(mark(state,false))
+            spans.push(if state is .Off { off_mark(clash(c.ports(),app.taken(c.root))) } else { mark(state,false) })
             // Filtering can hide the project a branch belongs to, so name it in full.
             let nested = c.worktree && app.filter.is_empty()
             spans.push(batatui.span(if nested { " └ " } else { " " },dim()))
@@ -115,17 +123,26 @@ priv fn draw_services(app: App, c: Checkout, area: batatui.Rect, mut b: batatui.
     let block = batatui.Block { title: " ${c.folder} ", kind: .Rounded, border_style: dim(), title_style: batatui.mods(batatui.BOLD) }
     block.render(area,mut b)
     let inner = block.inner(area)
+    let taken = app.taken(c.root)
     for i in 0..batatui.min(inner.h,c.services.len()) {
         let s = c.services[i].clone()
         let r = inner.row(i)
         let cells = batatui.split(r,.Horizontal,[.Length(3),.Length(9),.Length(11),.Length(11),.Fill(1)],1)
         let state = app.phase(s)
-        batatui.rich([batatui.span("${i+1} ",dim()),mark(state,s.task)]).render(cells[0],mut b)
+        batatui.rich([batatui.span("${i+1} ",dim()),if state is .Off { off_mark(clash(s.ports,taken)) } else { mark(state,s.task) }]).render(cells[0],mut b)
         b.label(cells[1],fit(s.name,cells[1].w),.Left,if state is .Off { batatui.Style {} } else { batatui.mods(batatui.BOLD) })
         b.label(cells[2],describe(app,s),.Left,if state is .Exited(_) && mark(state,s.task).content == "✗" { batatui.fg(.Red) } else { dim() })
         let ports = s.ports.clone()
         if ports.is_empty() { if app.live(s.id) is .Some(l) { ports = l.ports.clone() } }
-        b.label(cells[3],fit(port_list(ports),cells[3].w),.Left,batatui.fg(.Cyan))
+        // A running service's own ports are taken too, by itself.
+        let stopped = state is .Off | .Exited(_)
+        let shown: Vec<batatui.Span> = []
+        let words = fit(port_list(ports),cells[3].w).split(" ")
+        for n in 0..batatui.min(words.len(),ports.len()) {
+            let held = stopped && taken.contains(ports[n])
+            shown.push(batatui.span("${words[n]} ",batatui.fg(if held { .Red } else { .Cyan })))
+        }
+        batatui.rich(move shown).render(cells[3],mut b)
         b.label(cells[4],fit(s.run,cells[4].w),.Left,dim())
         if i == app.tab { b.paint(rect_from(r,4,9),batatui.Style { add: batatui.UNDERLINED }) }
     }

@@ -12,6 +12,10 @@ pub enum Effect {
 @derive(Copy, Eq)
 pub enum Phase { Off, Queued, Starting, Up, Stopping, Exited(u64) }
 
+/// How many of the ports something stopped would listen on are already taken.
+@derive(Copy, Eq)
+pub enum Clash { Free, Partial, Full }
+
 /// Something asked to stop. It stays until a later scan shows its processes gone.
 pub struct Stopping {
     pub id: str
@@ -203,6 +207,26 @@ priv fn App.rivals(app: App, ports: Vec<u64>, keep: Vec<str>) -> Vec<str> {
             for n in s.needs { if out.contains(n) { out.push(s.id.clone()); break } }
         }
     }
+    out
+}
+/// Ports something listens on, or that another checkout than `root` is about to.
+pub fn App.taken(app: App, root: str) -> Vec<u64> {
+    let out: Vec<u64> = [x.port for x in app.snap.listeners]
+    for c in app.checkouts {
+        if c.root == root { continue }
+        for s in c.services { if app.active(s) { for p in s.ports { out.push(p) } } }
+    }
+    out
+}
+pub fn clash(ports: Vec<u64>, taken: Vec<u64>) -> Clash {
+    let held: u64 = 0
+    for p in ports { if taken.contains(p) { held += 1 } }
+    if held == 0 { .Free } else if held < ports.len() { .Partial } else { .Full }
+}
+/// Every port a checkout's services listen on.
+pub fn Checkout.ports(c: Checkout) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for s in c.services { if !s.task { for p in s.ports { out.push(p) } } }
     out
 }
 /// Starts `ids`, first stopping whatever is in the way. Servers devvie didn't
