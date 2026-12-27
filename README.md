@@ -40,6 +40,15 @@ confirm = "Clears the local database."
 port is one the server picks itself: it never clashes, and its number shows once
 it is open. A worktree without the file uses the one in the project's main folder.
 
+`devvie check`, run in a project's folder, prints what its config resolves to and
+exits 1 if anything is wrong. For Claude Code there is also a skill that writes the
+file, or checks that an existing one is still current. Install it, then run
+`/devvie-config` in a project:
+
+```sh
+ln -s "$PWD/skills/devvie-config" ~/.claude/skills/devvie-config
+```
+
 It is written in [Blood](https://github.com/anomalyco/blood) 0.0.19 and runs on
 macOS. Projects that pin a Node version also need `fnm`.
 

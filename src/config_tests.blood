@@ -28,6 +28,8 @@ test "a project file is refused with a reason" {
     assert refusal("[[service]]\nscript='dev'\nports=['netlify 8888']").contains("should start with a port number")
     assert refusal("[[service]]\nname='a b'\nrun='x'").contains("spaces")
     assert refusal("[[service]").contains("line 1")
+    assert refusal("[[service]]\nscript='dev'\nport=3000").contains("unknown key `port`")
+    assert refusal("[[services]]\nscript='dev'").contains("unknown key `services`")
 }
 test "a project file wins over the main config, and worktrees without one share it" {
     provide { std.sys.MemFs } {
@@ -49,5 +51,21 @@ test "a project file wins over the main config, and worktrees without one share 
         assert shop[1].problem.contains("no `gone` script")
         assert found[1].services.is_empty() && !found[1].problem.is_empty()
         assert found[2].services[0].run == "npm run dev" && found[2].services[0].shows == "vite"
+    }
+}
+test "check reports what it resolves and everything that is wrong" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/s/shop")?
+        std.sys.write_text("/s/shop/package.json","{\"scripts\":{\"dev\":\"vite\"}}")?
+        std.sys.write_text("/s/shop/.env","SITE=http://localhost:4000")?
+        std.sys.write_text("/s/shop/devvie.toml","[[service]]\nscript='dev'\nports=['$$SITE site','dynamic']")?
+        let listed = parse_config("[[project]]\npath='/s/shop'","/me")?
+        let (good,ok) = check(listed,"/c.toml","/s/shop")
+        assert ok && good.contains("service dev: vite\n  :4000 site\n  dynamic")
+        let (stranger,known) = check(Config {},"/c.toml","/s/shop")
+        assert !known && stranger.contains("✗ not listed in /c.toml")
+        std.sys.write_text("/s/shop/devvie.toml","[[service]]\nscript='gone'\nports=['$$NOPE']")?
+        let (bad,fine) = check(listed,"/c.toml","/s/shop")
+        assert !fine && bad.contains("✗ no `gone` script") && bad.contains("✗ $$NOPE")
     }
 }

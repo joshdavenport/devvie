@@ -50,6 +50,14 @@ priv fn required(v: toml.Value, key: str, place: str) -> str fails { BadConfig }
     if found.is_empty() { fail BadConfig { msg: "$place needs `$key`" } }
     found
 }
+/// Refuses keys devvie doesn't know, which would otherwise be ignored without a word.
+priv fn only(v: toml.Value, keys: Vec<str>, place: str) fails { BadConfig } {
+    if v is .Table { entries } {
+        for e in entries {
+            if !keys.contains(e.key) { fail BadConfig { msg: "$place: unknown key `${e.key}`, expected ${std.text.join(keys,", ")}" } }
+        }
+    }
+}
 priv fn service_spec(v: toml.Value, place: str, task: bool) -> ServiceSpec fails { BadConfig } {
     let script = v.get_str("script") ?? ""
     let name = v.get_str("name") ?? script.clone()
@@ -65,6 +73,7 @@ priv fn service_spec(v: toml.Value, place: str, task: bool) -> ServiceSpec fails
             fail BadConfig { msg: "$place: `$p` should start with a port number, a $$VARIABLE or `$DYNAMIC`" }
         }
     }
+    only(v,["name","script","run","dir","ports","needs","confirm"],"$place: `$name`")?
     ServiceSpec {
         dir: v.get_str("dir") ?? ""
         needs: strings(v,"needs")?
@@ -111,7 +120,11 @@ pub fn parse_config(text: str, home: str) -> Config fails { BadConfig } {
     config
 }
 /// What a project's own config file says to run.
-pub fn parse_project(text: str) -> Vec<ServiceSpec> fails { BadConfig } { service_specs(parse_toml(text)?,PROJECT_FILE)? }
+pub fn parse_project(text: str) -> Vec<ServiceSpec> fails { BadConfig } {
+    let doc = parse_toml(text)?
+    only(doc,["service","task"],PROJECT_FILE)?
+    service_specs(doc,PROJECT_FILE)?
+}
 
 /// A port a service listens on. No number means it picks one each time it starts.
 pub struct Port { pub number: Option<u64>, pub label: str = "" }
@@ -257,6 +270,15 @@ priv fn spec_at(spec: ProjectSpec, root: str) -> ProjectSpec needs { std.sys.Fs 
     for i in 0..out.services.len() { find_script(mut out.services[i],root) }
     out
 }
+/// The checkout's env files, one after the other. Later ones win, as they do in Vite and Next.
+priv fn env_at(root: str) -> str needs { std.sys.Fs } {
+    let env = ""
+    for file in [".env",".env.local"] {
+        env.push(std.sys.Fs.read_text("$root/$file") ?? "")
+        env.push("\n")
+    }
+    env
+}
 /// Every configured folder that exists, each followed by its worktrees.
 pub fn discover(config: Config) -> Vec<Checkout> needs { std.sys.Fs } {
     let out: Vec<Checkout> = []
@@ -270,14 +292,51 @@ pub fn discover(config: Config) -> Vec<Checkout> needs { std.sys.Fs } {
         }
         roots.sort()
         for root in roots {
-            let env = ""
-            // Later files win, as they do in Vite and Next.
-            for file in [".env",".env.local"] {
-                env.push(std.sys.Fs.read_text("$root/$file") ?? "")
-                env.push("\n")
-            }
-            out.push(checkout_of(spec_at(spec,root),root,env))
+            out.push(checkout_of(spec_at(spec,root),root,env_at(root)))
         }
     }
     out
+}
+
+/// What `devvie check` prints about the checkout at `root`, and whether nothing is wrong.
+/// Problems start with `✗`.
+pub fn check(config: Config, config_path: str, root: str) -> (str,bool) needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let ok = true
+    let listed: Option<ProjectSpec> = .None
+    for p in config.projects {
+        let path = std.sys.Fs.resolve(p.path) ?? p.path.clone()
+        if root == path || root.starts_with("$path--") { listed = .Some(p.clone()) }
+    }
+    let given: ProjectSpec = if listed is .Some(p) { p.clone() } else { ProjectSpec { path: root.clone(), services: [] } }
+    let source = ""
+    for folder in [root.clone(),given.path.clone()] {
+        let file = "$folder/$PROJECT_FILE"
+        if source.is_empty() && (std.sys.Fs.exists(file) ?? false) { source = file }
+    }
+    if source.is_empty() {
+        out.push("No $PROJECT_FILE here")
+        if !given.services.is_empty() { out.push("Using the entries in $config_path") }
+    } else {
+        out.push("Using $source")
+        if !given.services.is_empty() { ok = false; out.push("✗ $config_path describes this project too, and those entries are ignored: leave only its path there") }
+    }
+    if listed.is_none() { ok = false; out.push("✗ not listed in $config_path, so devvie won't show it: add a [[project]] with path = \"$root\"") }
+    let spec = spec_at(given,root)
+    if !spec.problem.is_empty() { ok = false; out.push("✗ ${spec.problem}") }
+    let env = env_at(root)
+    for s in spec.services {
+        out.push("")
+        out.push("${if s.task { "task" } else { "service" }} ${s.name}: ${if s.shows.is_empty() { s.run.clone() } else { s.shows.clone() }}")
+        if !s.problem.is_empty() { ok = false; out.push("  ✗ ${s.problem}") }
+        for p in s.ports {
+            let found = resolve_ports([p.clone()],env)
+            if found.is_empty() { ok = false; out.push("  ✗ $p: no local port under that name in .env or .env.local"); continue }
+            let number = if found[0].number is .Some(n) { ":$n" } else { DYNAMIC.clone() }
+            out.push("  $number ${found[0].label}".trim_end())
+        }
+        if !s.needs.is_empty() { out.push("  needs ${std.text.join(s.needs,", ")}") }
+        if !s.confirm.is_empty() { out.push("  asks first: ${s.confirm}") }
+    }
+    (std.text.join(out,"\n"),ok)
 }
