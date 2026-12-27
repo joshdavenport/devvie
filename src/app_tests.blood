@@ -257,6 +257,21 @@ test "the screen shows state, ports and strays at small and large sizes" {
         app.draw(mut small)
     }
 }
+test "the list shows a project's branch under it, calls a worktree by its branch, and finds both" {
+    let app = shops()?
+    app.checkouts[0].branch = "feat/cart"
+    app.checkouts[1].branch = "fix/tax"
+    let b = batatui.Buffer.new(batatui.rect(0,0,110,20))
+    app.draw(mut b)
+    let lines = b.plain().lines()
+    assert lines[2].contains("○ shop")
+    assert lines[3].contains("  feat/cart")
+    assert lines[4].contains("└ fix/tax")
+    assert lines[1].contains("shop · feat/cart")
+    for key in ["/","t","a","x"] { app.key(key,1) }
+    assert app.rows().len() == 1
+    assert app.selected() == .Some(.Checkout(1))
+}
 test "with nothing configured the list says so" {
     let app = App { checkouts: [], watch: [] }
     let b = batatui.Buffer.new(batatui.rect(0,0,80,10))

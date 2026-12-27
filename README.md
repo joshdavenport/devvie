@@ -62,6 +62,9 @@ macOS. Projects that pin a Node version also need `fnm`.
 - **A red circle** on a stopped project means something already holds its ports;
   half red means only some of them. The ports under each service show
   which, and what has them. Starting it still sorts that out.
+- **Branches** are read from git's own files every ten seconds, without running
+  git. A project's is on the line under its name, a worktree is listed by its
+  branch, and `/` filters by either.
 - **Node versions** come from the checkout's `.nvmrc` or `.node-version`, through fnm.
 - **Logs** are in `~/.local/state/devvie/<folder>.<service>.log`, overwritten on each start.
 

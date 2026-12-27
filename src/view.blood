@@ -71,7 +71,7 @@ priv fn draw_row(app: App, row: Row, area: batatui.Rect, mut b: batatui.Buffer) 
             let nested = c.worktree && app.filter.is_empty()
             spans.push(batatui.span(if nested { " └ " } else { " " },dim()))
             let style = if state is .Off { batatui.Style {} } else { batatui.mods(batatui.BOLD) }
-            spans.push(batatui.span(fit(if nested { c.label } else { c.folder },batatui.sub(room,if nested { 4 } else { 2 })),style))
+            spans.push(batatui.span(fit(if nested { c.title() } else { c.folder },batatui.sub(room,if nested { 4 } else { 2 })),style))
         }
         .Stray(i) => {
             let s = app.strays[i].clone()
@@ -83,6 +83,20 @@ priv fn draw_row(app: App, row: Row, area: batatui.Rect, mut b: batatui.Buffer) 
     b.label(area,right,.Right,batatui.fg(.Cyan))
     batatui.rich(move spans).render(area,mut b)
 }
+/// A row's second line, or empty when it has nothing to add.
+priv fn detail(app: App, row: Row) -> str {
+    match row {
+        .Checkout(i) => {
+            let c = app.checkouts[i].clone()
+            // An unfiltered worktree already goes by its branch.
+            if c.worktree && app.filter.is_empty() { "" } else { c.branch }
+        }
+        .Stray(_) => ""
+    }
+}
+/// A line of the project list.
+priv enum Line { Heading, Name(u64), Detail(u64,str) }
+
 priv fn draw_list(app: App, area: batatui.Rect, mut b: batatui.Buffer) {
     let title = if app.filtering { " /${app.filter}▏" } else if app.filter.is_empty() { " Projects " } else { " /${app.filter} " }
     let block = batatui.Block { title, kind: .Rounded, border_style: dim(), title_style: batatui.mods(batatui.BOLD) }
@@ -94,21 +108,32 @@ priv fn draw_list(app: App, area: batatui.Rect, mut b: batatui.Buffer) {
         return
     }
     // The heading above strays takes a line of its own.
-    let lines: Vec<Option<u64>> = []
+    let lines: Vec<Line> = []
     let headed = false
     let at: u64 = 0
     for i in 0..rows.len() {
-        if rows[i] is .Stray(_) { if !headed { headed = true; lines.push(.None) } }
+        if rows[i] is .Stray(_) { if !headed { headed = true; lines.push(.Heading) } }
         if i == app.cursor { at = lines.len() }
-        lines.push(.Some(i))
+        lines.push(.Name(i))
+        let more = detail(app,rows[i])
+        if !more.is_empty() { lines.push(.Detail(i,more)) }
     }
     let first = batatui.min(batatui.sub(at+1,inner.h/2),batatui.sub(lines.len(),inner.h))
     for y in 0..batatui.min(inner.h,lines.len()-first) {
         let r = inner.row(y)
-        if lines[first+y] is .Some(i) {
-            draw_row(app,rows[i],r,mut b)
-            if i == app.cursor { b.paint(r,batatui.Style { add: batatui.REVERSED }) }
-        } else { b.label(r,"started outside devvie",.Left,dim()) }
+        let selected = false
+        match lines[first+y] {
+            .Heading => b.label(r,"started outside devvie",.Left,dim())
+            .Name(i) => {
+                draw_row(app,rows[i],r,mut b)
+                selected = i == app.cursor
+            }
+            .Detail(i,text) => {
+                selected = i == app.cursor
+                b.label(rect_from(r,2,batatui.sub(r.w,2)),fit(text,batatui.sub(r.w,2)),.Left,if selected { batatui.Style {} } else { dim() })
+            }
+        }
+        if selected { b.paint(r,batatui.Style { add: batatui.REVERSED }) }
     }
 }
 priv fn describe(app: App, s: Service) -> str {
@@ -163,7 +188,8 @@ priv fn draw_port(app: App, c: Checkout, p: PortRow, r: batatui.Rect, mut b: bat
     b.label(cells[2],fit(note,cells[2].w),.Left,style)
 }
 priv fn draw_services(app: App, c: Checkout, entries: Vec<Entry>, area: batatui.Rect, mut b: batatui.Buffer) {
-    let block = batatui.Block { title: " ${c.folder} ", kind: .Rounded, border_style: dim(), title_style: batatui.mods(batatui.BOLD) }
+    let name = if c.branch.is_empty() { c.folder.clone() } else { "${c.folder} · ${c.branch}" }
+    let block = batatui.Block { title: " ${fit(name,batatui.sub(area.w,4))} ", kind: .Rounded, border_style: dim(), title_style: batatui.mods(batatui.BOLD) }
     block.render(area,mut b)
     let inner = block.inner(area)
     for y in 0..batatui.min(inner.h,entries.len()) {

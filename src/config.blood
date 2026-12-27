@@ -154,9 +154,16 @@ pub struct Checkout {
     pub folder: str
     pub root: str
     pub worktree: bool = false
+    /// The git branch, the short commit when detached, or empty outside git.
+    pub branch: str = ""
     pub services: Vec<Service> = []
     /// What is wrong with its config, or empty.
     pub problem: str = ""
+}
+/// What the list calls it. A worktree goes by its branch, which can differ from
+/// the one its folder was named after.
+pub fn Checkout.title(c: Checkout) -> str {
+    if c.worktree && !c.branch.is_empty() { c.branch.clone() } else { c.label.clone() }
 }
 
 /// The value of `name` in the text of an env file, without quotes.
@@ -279,6 +286,24 @@ priv fn env_at(root: str) -> str needs { std.sys.Fs } {
     }
     env
 }
+/// What the text of a git HEAD file has checked out: a branch, or a short commit.
+pub fn branch_in(head: str) -> str {
+    let l = head.trim()
+    let prefix = "ref: refs/heads/"
+    if l.starts_with(prefix) { return l[prefix.len()..l.len()].clone() }
+    if l.starts_with("ref:") || l.len() < 7 { "" } else { l[0..7].clone() }
+}
+/// Read from git's own files, because running git for every checkout would be slow.
+priv fn branch_at(root: str) -> str needs { std.sys.Fs } {
+    // In a worktree `.git` is a file that names the real folder.
+    let link = (std.sys.Fs.read_text("$root/.git") ?? "").trim()
+    let dir = "$root/.git"
+    if link.starts_with("gitdir:") {
+        let to = link[7..link.len()].clone().trim()
+        dir = if to.starts_with("/") { to } else { "$root/$to" }
+    }
+    branch_in(std.sys.Fs.read_text("$dir/HEAD") ?? "")
+}
 /// Every configured folder that exists, each followed by its worktrees.
 pub fn discover(config: Config) -> Vec<Checkout> needs { std.sys.Fs } {
     let out: Vec<Checkout> = []
@@ -292,7 +317,9 @@ pub fn discover(config: Config) -> Vec<Checkout> needs { std.sys.Fs } {
         }
         roots.sort()
         for root in roots {
-            out.push(checkout_of(spec_at(spec,root),root,env_at(root)))
+            let c = checkout_of(spec_at(spec,root),root,env_at(root))
+            c.branch = branch_at(root)
+            out.push(move c)
         }
     }
     out

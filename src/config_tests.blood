@@ -18,6 +18,24 @@ test "worktrees share the project's services with their own ids and folders" {
     assert c.services[1].needs == ["shop--feat-pay.db"]
     assert c.services[1].cwd == "/me/Sites/shop--feat-pay/web"
 }
+test "branches come from git's files, in main folders and worktrees" {
+    provide { std.sys.MemFs } {
+        for (path,text) in [
+            ("/s/shop/.git/HEAD","ref: refs/heads/feat/pay\n"),
+            ("/s/shop/.git/worktrees/a/HEAD","ref: refs/heads/fix/tax\n"),
+            ("/s/shop/.git/worktrees/b/HEAD","0123456789abcdef0123456789abcdef01234567\n"),
+            ("/s/shop--a/.git","gitdir: /s/shop/.git/worktrees/a\n"),
+            ("/s/shop--b/.git","gitdir: ../shop/.git/worktrees/b\n"),
+            ("/s/shop--c/readme","x"),
+        ] {
+            std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+            std.sys.write_text(path,text)?
+        }
+        let found = discover(parse_config("[[project]]\npath='/s/shop'","/me")?)
+        assert [c.branch.clone() for c in found] == ["feat/pay","fix/tax","0123456",""]
+        assert [c.title() for c in found] == ["shop","fix/tax","0123456","c"]
+    }
+}
 test "a need that names nothing is refused" {
     let bad = try { parse_config("[[project]]\npath='/a'\n[[project.service]]\nname='web'\nrun='x'\nneeds=['db']","/me")?; "" } catch { BadConfig { msg } => msg }
     assert bad.contains("unknown service `db`")

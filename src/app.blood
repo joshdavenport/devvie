@@ -121,7 +121,8 @@ pub fn App.rows(app: App) -> Vec<Row> {
     let out: Vec<Row> = []
     let want = std.text.lower(app.filter)
     for i in 0..app.checkouts.len() {
-        if want.is_empty() || std.text.lower(app.checkouts[i].folder).contains(want) { out.push(.Checkout(i)) }
+        let c = app.checkouts[i].clone()
+        if want.is_empty() || std.text.lower(c.folder).contains(want) || std.text.lower(c.branch).contains(want) { out.push(.Checkout(i)) }
     }
     for i in 0..app.strays.len() {
         if want.is_empty() || std.text.lower(app.strays[i].folder).contains(want) { out.push(.Stray(i)) }
@@ -306,7 +307,7 @@ pub fn App.start(mut app: App, ids: Vec<str>, now: u64, evict: bool) {
     for id in rivals { app.stop(id,now) }
     let from: Vec<str> = []
     for c in app.checkouts {
-        for s in c.services { if rivals.contains(s.id) && !from.contains(c.label) { from.push(c.label.clone()) } }
+        for s in c.services { if rivals.contains(s.id) && !from.contains(c.title()) { from.push(c.title()) } }
     }
     app.notice = if from.is_empty() { "" } else { "Freed its ports from ${std.text.join(from,", ")}" }
     for id in wanted {
