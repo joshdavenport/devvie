@@ -90,8 +90,9 @@ priv fn App.is_stopping(app: App, id: str) -> bool {
 pub fn App.phase(app: App, s: Service) -> Phase {
     if app.is_stopping(s.id) { return .Stopping }
     if app.live(s.id) is .Some(l) {
-        for p in s.ports { if !l.ports.contains(p) { return .Starting } }
-        return .Up
+        let fixed = s.fixed()
+        for p in fixed { if !l.ports.contains(p) { return .Starting } }
+        return if l.ports.len() < s.ports.len() { .Starting } else { .Up }
     }
     if app.launching(s.id) { return .Starting }
     if app.queue.contains(s.id) { return .Queued }
@@ -198,7 +199,7 @@ priv fn App.rivals(app: App, ports: Vec<u64>, keep: Vec<str>) -> Vec<str> {
     for c in app.checkouts {
         for s in c.services {
             if keep.contains(s.id) || !app.active(s) { continue }
-            let held = s.ports.clone()
+            let held = s.fixed()
             if app.live(s.id) is .Some(l) { for p in l.ports { held.push(p) } }
             if overlaps(held,ports) { out.push(s.id.clone()) }
         }
@@ -214,19 +215,64 @@ pub fn App.taken(app: App, root: str) -> Vec<u64> {
     let out: Vec<u64> = [x.port for x in app.snap.listeners]
     for c in app.checkouts {
         if c.root == root { continue }
-        for s in c.services { if app.active(s) { for p in s.ports { out.push(p) } } }
+        for s in c.services { if app.active(s) { for p in s.fixed() { out.push(p) } } }
     }
     out
 }
-pub fn clash(ports: Vec<u64>, taken: Vec<u64>) -> Clash {
+/// Who has a port that `taken` lists for `root`: a service's id, or a folder and command.
+pub fn App.holder(app: App, port: u64, root: str) -> str {
+    for l in app.lives { if l.ports.contains(port) { return l.id.clone() } }
+    if app.snap.holder(port) is .Some(h) {
+        let folder = basename(h.folder)
+        return if folder.is_empty() { h.command.clone() } else { "$folder (${h.command})" }
+    }
+    for c in app.checkouts {
+        if c.root == root { continue }
+        for s in c.services { if s.fixed().contains(port) && app.active(s) { return s.id.clone() } }
+    }
+    ""
+}
+pub fn clash(ports: Vec<Port>, taken: Vec<u64>) -> Clash {
     let held: u64 = 0
-    for p in ports { if taken.contains(p) { held += 1 } }
+    for p in ports { if p.number is .Some(n) { if taken.contains(n) { held += 1 } } }
     if held == 0 { .Free } else if held < ports.len() { .Partial } else { .Full }
 }
-/// Every port a checkout's services listen on.
-pub fn Checkout.ports(c: Checkout) -> Vec<u64> {
-    let out: Vec<u64> = []
-    for s in c.services { if !s.task { for p in s.ports { out.push(p) } } }
+/// Every port of a checkout's services.
+pub fn Checkout.ports(c: Checkout) -> Vec<Port> {
+    let out: Vec<Port> = []
+    for s in c.services { if !s.task { for p in s.ports { out.push(p.clone()) } } }
+    out
+}
+@derive(Copy, Eq)
+pub enum PortState { Free, Taken, Waiting, Open, Dynamic, Undeclared }
+/// One port of a service as it stands now. No number means it hasn't been picked yet.
+pub struct PortRow { pub number: Option<u64>, pub label: str = "", pub state: PortState }
+/// Ports from here up are handed out at random, so a config could never name them.
+priv const RANDOM_PORTS: u64 = 49152
+
+/// The ports in `s`'s config, then any others it opened.
+pub fn App.port_rows(app: App, s: Service, taken: Vec<u64>) -> Vec<PortRow> {
+    let open: Vec<u64> = if app.live(s.id) is .Some(l) { l.ports.clone() } else { [] }
+    let stopped = app.phase(s) is .Off | .Exited(_)
+    let fixed = s.fixed()
+    let spare: Vec<u64> = []
+    for p in open { if !fixed.contains(p) { spare.push(p) } }
+    let used: u64 = 0
+    let out: Vec<PortRow> = []
+    for p in s.ports {
+        let number = p.number
+        let state: PortState = .Dynamic
+        if number is .Some(n) {
+            state = if open.contains(n) { .Open } else if !stopped { .Waiting } else if taken.contains(n) { .Taken } else { .Free }
+        } else if used < spare.len() {
+            number = .Some(spare[used])
+            used += 1
+            state = .Open
+        } else if !stopped { state = .Waiting }
+        out.push(PortRow { number, label: p.label.clone(), state })
+    }
+    if s.task { return out }
+    for i in used..spare.len() { if spare[i] < RANDOM_PORTS { out.push(PortRow { number: .Some(spare[i]), state: .Undeclared }) } }
     out
 }
 /// Starts `ids`, first stopping whatever is in the way. Servers devvie didn't
@@ -234,8 +280,11 @@ pub fn Checkout.ports(c: Checkout) -> Vec<u64> {
 pub fn App.start(mut app: App, ids: Vec<str>, now: u64, evict: bool) {
     let wanted = app.wanted(ids)
     if wanted.is_empty() { return }
+    for id in wanted {
+        if app.service(id) is .Some(s) { if !s.problem.is_empty() { app.notice = "$id: ${s.problem}"; return } }
+    }
     let ports: Vec<u64> = []
-    for id in wanted { if app.service(id) is .Some(s) { for p in s.ports { ports.push(p) } } }
+    for id in wanted { if app.service(id) is .Some(s) { for p in s.fixed() { ports.push(p) } } }
     let blockers: Vec<Stray> = []
     let ours: Vec<u64> = []
     for l in app.lives { for pid in l.pids { ours.push(pid) } }
@@ -274,7 +323,8 @@ priv fn App.advance(mut app: App, now: u64) {
         let found = app.service(id)
         if found is .Some(s) {
             let ready = !app.is_stopping(id)
-            for x in app.snap.listeners { if s.ports.contains(x.port) { ready = false } }
+            let fixed = s.fixed()
+            for x in app.snap.listeners { if fixed.contains(x.port) { ready = false } }
             let lost = ""
             for n in s.needs {
                 if app.service(n) is .Some(need) {
@@ -381,6 +431,7 @@ priv fn App.stop_selected(mut app: App, now: u64) {
 priv fn App.restart(mut app: App, now: u64) {
     if app.shown() is .Some(s) {
         if s.task || !app.active(s) { app.notice = "${s.id} isn't running"; return }
+        if !s.problem.is_empty() { app.notice = "${s.id}: ${s.problem}"; return }
         app.stop(s.id,now)
         app.queue.push(s.id.clone())
     }
@@ -395,8 +446,7 @@ priv fn App.browse(mut app: App) {
     if app.selected() is .Some(row) {
         match row {
             .Checkout(_) => { if app.shown() is .Some(s) {
-                ports = s.ports.clone()
-                if app.live(s.id) is .Some(l) { if ports.is_empty() { ports = l.ports.clone() } }
+                for row in app.port_rows(s,[]) { if row.number is .Some(n) { ports.push(n) } }
             } }
             .Stray(i) => ports = app.strays[i].ports.clone()
         }
@@ -465,6 +515,11 @@ pub fn App.refresh(mut app: App, move checkouts: Vec<Checkout>) {
         let running = false
         for s in old.services { if app.active(s) { running = true } }
         if !kept && running { checkouts.push(old.clone()) }
+    }
+    // A config file broken halfway through an edit shouldn't lose what is running.
+    for i in 0..checkouts.len() {
+        if checkouts[i].problem.is_empty() || !checkouts[i].services.is_empty() { continue }
+        for old in app.checkouts { if old.root == checkouts[i].root { checkouts[i].services = old.services.clone() } }
     }
     app.checkouts = move checkouts
     let rows = app.rows()

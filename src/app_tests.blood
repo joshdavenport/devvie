@@ -10,7 +10,7 @@ ports = [8080]
 [[project.service]]
 name = "web"
 run = "pnpm dev"
-ports = [8888]
+ports = ["8888 site"]
 needs = ["db"]
 [[project.task]]
 name = "seed"
@@ -100,14 +100,63 @@ priv fn reds(app: App) -> str {
     for c in b.cells.slice(110,b.cells.len()) { if c.style.fg == .Red && c.symbol != " " { out.push(c.symbol) } }
     out
 }
-test "the services panel shows which port is taken, but not a service's own" {
+test "the services panel shows which port is taken and by whom, but not a service's own" {
     let app = shops()?
     app.observe(scan([("shop.db",10,8080)],1),1)
     assert reds(app) == "◐"
     app.key("j",1)
-    assert reds(app) == "●:8080◐"
+    assert reds(app) == "●◐:8080takenbyshop.db"
     app.observe(scan([("shop--pay.db",10,8080),("",50,8888)],2),2)
-    assert reds(app) == "●●:8888"
+    assert reds(app) == "●●:8888takenbyother(nodeserver.js)"
+    // Starting: nothing listens yet, so only the config says who will.
+    app.observe(scan([("shop.db",10,0)],3),3)
+    assert reds(app) == "●◐:8080takenbyshop.db"
+}
+test "a dynamic port never clashes, and shows its number once open" {
+    let text = "[[service]]\nname='web'\nrun='astro dev'\nports=['dynamic site']"
+    let spec = ProjectSpec { path: "/s/shop", services: parse_project(text)? }
+    let app = App { checkouts: [checkout_of(spec,"/s/shop",""),checkout_of(spec,"/s/shop--pay","")] }
+    let web = app.checkouts[1].services[0].clone()
+    app.observe(scan([("shop.web",10,4321)],1),1)
+    app.key("j",1)
+    assert reds(app) == ""
+    assert app.port_rows(web,app.taken("/s/shop--pay"))[0].state == .Dynamic
+    // Beside a port that is taken, it makes the clash a partial one.
+    let ports = web.ports.clone()
+    ports.push(Port { number: .Some(4321) })
+    assert clash(ports,app.taken("/s/shop--pay")) == .Partial
+    app.key("\r",2)
+    assert done(mut app) == "+shop--pay.web"
+    app.observe(scan([("shop.web",10,4321),("shop--pay.web",11,0)],3),3)
+    assert app.phase(web) == .Starting
+    app.observe(scan([("shop.web",10,4321),("shop--pay.web",11,4322)],4),4)
+    assert app.phase(web) == .Up
+    let row = app.port_rows(web,[])[0].clone()
+    assert row.number == .Some(4322) && row.label == "site" && row.state == .Open
+    app.key("o",5)
+    assert done(mut app) == "http://localhost:4322"
+}
+test "a port missing from the config is shown, unless it was handed out at random" {
+    let app = shops()?
+    let snap = scan([("shop.db",10,8080)],1)
+    for port in [9000u64,50123] { snap.listeners.push(Listener { pid: 10, port }) }
+    app.observe(move snap,1)
+    let rows = app.port_rows(app.checkouts[0].services[0],[])
+    assert [r.number ?? 0 for r in rows] == [8080,9000]
+    assert rows[1].state == .Undeclared
+}
+test "a script that doesn't exist isn't started, and a broken config keeps what runs" {
+    let app = shops()?
+    app.observe(scan([("shop.db",10,8080)],1),1)
+    let broken = app.checkouts.clone()
+    broken[0].services = []
+    broken[0].problem = "line 3: oops"
+    app.refresh(move broken)
+    assert app.service("shop.db").is_some()
+    app.checkouts[0].services[1].problem = "no `dev` script in package.json"
+    app.key("2",2)
+    assert done(mut app) == "" && app.queue.is_empty()
+    assert app.notice.contains("no `dev` script")
 }
 test "a scan begun before a stop does not count as proof of it" {
     let app = shops()?
@@ -202,6 +251,7 @@ test "the screen shows state, ports and strays at small and large sizes" {
     assert screen.contains("└ pay")
     assert screen.contains("◆ other")
     assert screen.contains("ready in 200ms")
+    assert screen.contains(":8888") && screen.contains("site")
     for (w,h) in [(0u64,0u64),(1,1),(20,5),(40,10)] {
         let small = batatui.Buffer.new(batatui.rect(0,0,w,h))
         app.draw(mut small)

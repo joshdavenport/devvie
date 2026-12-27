@@ -11,8 +11,34 @@ devvie
 ```
 
 The first run writes an example `~/.config/devvie/config.toml` that explains every
-setting. List your projects there, with each one's services and tasks, then start
-devvie again. Worktrees named `<folder>--<branch>` are picked up automatically.
+setting. List your projects there, then start devvie again. Worktrees named `<folder>--<branch>` are picked up automatically.
+
+## Describing a project
+
+Put a `devvie.toml` in the project's root, or the same entries under its
+`[[project]]` in the main config. The project's own file wins.
+
+```toml
+[[service]]
+name = "db"
+script = "dev:db"
+ports = ["8080 database"]
+
+[[service]]
+name = "web"
+script = "dev"
+ports = ["8888 netlify", "dynamic astro"]
+needs = ["db"]
+
+[[task]]
+script = "db:reset"
+needs = ["db"]
+confirm = "Clears the local database."
+```
+
+`script` is a `package.json` script; use `run` for any other command. A `dynamic`
+port is one the server picks itself: it never clashes, and its number shows once
+it is open. A worktree without the file uses the one in the project's main folder.
 
 It is written in [Blood](https://github.com/anomalyco/blood) 0.0.19 and runs on
 macOS. Projects that pin a Node version also need `fnm`.
@@ -25,8 +51,8 @@ macOS. Projects that pin a Node version also need `fnm`.
 - **Servers started elsewhere are shown too**, if they run under a `watch`
   folder. devvie only stops those after asking.
 - **A red circle** on a stopped project means something already holds its ports;
-  half red means only some of them. Its services panel shows which ports in red.
-  Starting it still sorts that out.
+  half red means only some of them. The ports under each service show
+  which, and what has them. Starting it still sorts that out.
 - **Node versions** come from the checkout's `.nvmrc` or `.node-version`, through fnm.
 - **Logs** are in `~/.local/state/devvie/<folder>.<service>.log`, overwritten on each start.
 

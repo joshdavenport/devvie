@@ -3,18 +3,31 @@ namespace devvie
 /// One thing a project can run. A task runs to completion; a service keeps going.
 pub struct ServiceSpec {
     pub name: str
-    pub run: str
+    /// A shell command. Worked out from `script` when that is set.
+    pub run: str = ""
+    /// A script in package.json, run with the project's package manager.
+    pub script: str = ""
     pub dir: str = ""
-    /// Port numbers, or `$VAR` for the port in that variable's local URL in the checkout's env files.
+    /// Each a port number, `$VAR` for the port in that variable's local URL in the
+    /// checkout's env files, or DYNAMIC, then optionally a space and what it is for.
     pub ports: Vec<str> = []
     pub needs: Vec<str> = []
     pub task: bool = false
     /// What to warn about before running it. Empty runs straight away.
     pub confirm: str = ""
+    /// The command to show: what a script really runs.
+    pub shows: str = ""
+    /// Why it can't be started, or empty.
+    pub problem: str = ""
 }
-pub struct ProjectSpec { pub path: str, pub services: Vec<ServiceSpec> }
+pub struct ProjectSpec { pub path: str, pub services: Vec<ServiceSpec>, pub problem: str = "" }
 pub struct Config { pub watch: Vec<str> = [], pub projects: Vec<ProjectSpec> = [] }
 pub struct BadConfig { pub msg: str }
+
+/// A project's own config, in the root of its checkout. It replaces what the main config says to run.
+priv const PROJECT_FILE: str = "devvie.toml"
+/// Stands for a port the service picks itself, so nothing can clash with it.
+priv const DYNAMIC: str = "dynamic"
 
 pub fn expand_home(path: str, home: str) -> str {
     if path == "~" { return home.clone() }
@@ -38,57 +51,89 @@ priv fn required(v: toml.Value, key: str, place: str) -> str fails { BadConfig }
     found
 }
 priv fn service_spec(v: toml.Value, place: str, task: bool) -> ServiceSpec fails { BadConfig } {
-    let name = required(v,"name",place)?
+    let script = v.get_str("script") ?? ""
+    let name = v.get_str("name") ?? script.clone()
+    if name.is_empty() { fail BadConfig { msg: "$place needs `name` or `script`" } }
+    // The name goes into a file name and a command line that scans split on spaces.
+    if name.contains("/") || name.contains(" ") { fail BadConfig { msg: "$place: `$name` can't contain spaces or slashes" } }
+    let run = v.get_str("run") ?? ""
+    if run.is_empty() == script.is_empty() { fail BadConfig { msg: "$place: `$name` needs either `script` or `run`" } }
+    let ports = strings(v,"ports")?
+    for p in ports {
+        let (port,_) = word(p)
+        if port != DYNAMIC && !port.starts_with("$$") && local_port(port).is_none() {
+            fail BadConfig { msg: "$place: `$p` should start with a port number, a $$VARIABLE or `$DYNAMIC`" }
+        }
+    }
     ServiceSpec {
-        run: required(v,"run","$place: $name")?
         dir: v.get_str("dir") ?? ""
-        ports: strings(v,"ports")?
         needs: strings(v,"needs")?
         confirm: v.get_str("confirm") ?? ""
-        name, task
+        shows: run.clone()
+        name, run, script, ports, task
+    }
+}
+/// The `[[service]]` and `[[task]]` entries of `v`.
+priv fn service_specs(v: toml.Value, place: str) -> Vec<ServiceSpec> fails { BadConfig } {
+    let services: Vec<ServiceSpec> = []
+    for item in v.get_array("service") ?? [] { services.push(service_spec(item,place,false)?) }
+    for item in v.get_array("task") ?? [] { services.push(service_spec(item,place,true)?) }
+    for i in 0..services.len() {
+        for j in 0..i {
+            if services[i].name == services[j].name {
+                fail BadConfig { msg: "$place has two entries named `${services[i].name}`" }
+            }
+        }
+        for need in services[i].needs {
+            let known = false
+            for other in services { if other.name == need && !other.task { known = true } }
+            if !known || need == services[i].name {
+                fail BadConfig { msg: "$place: `${services[i].name}` needs unknown service `$need`" }
+            }
+        }
+    }
+    services
+}
+priv fn parse_toml(text: str) -> toml.Value fails { BadConfig } {
+    try { toml.parse(text)? } catch {
+        toml.Error { line, msg, .. } => { fail BadConfig { msg: "line $line: $msg" } }
     }
 }
 pub fn parse_config(text: str, home: str) -> Config fails { BadConfig } {
-    let doc = try { toml.parse(text)? } catch {
-        toml.Error { line, msg, .. } => { fail BadConfig { msg: "line $line: $msg" } }
-    }
+    let doc = parse_toml(text)?
     let config = Config {}
     for dir in strings(doc,"watch")? { config.watch.push(expand_home(dir,home)) }
     for entry in doc.get_array("project") ?? [] {
         let path = expand_home(required(entry,"path","every [[project]]")?,home)
-        let services: Vec<ServiceSpec> = []
-        for item in entry.get_array("service") ?? [] { services.push(service_spec(item,path,false)?) }
-        for item in entry.get_array("task") ?? [] { services.push(service_spec(item,path,true)?) }
-        for i in 0..services.len() {
-            for j in 0..i {
-                if services[i].name == services[j].name {
-                    fail BadConfig { msg: "$path has two entries named `${services[i].name}`" }
-                }
-            }
-            for need in services[i].needs {
-                let known = false
-                for other in services { if other.name == need && !other.task { known = true } }
-                if !known || need == services[i].name {
-                    fail BadConfig { msg: "$path: `${services[i].name}` needs unknown service `$need`" }
-                }
-            }
-        }
+        let services = service_specs(entry,path)?
         config.projects.push(ProjectSpec { path, services })
     }
     config
 }
+/// What a project's own config file says to run.
+pub fn parse_project(text: str) -> Vec<ServiceSpec> fails { BadConfig } { service_specs(parse_toml(text)?,PROJECT_FILE)? }
 
+/// A port a service listens on. No number means it picks one each time it starts.
+pub struct Port { pub number: Option<u64>, pub label: str = "" }
 pub struct Service {
     /// `<checkout folder>.<name>`: names the log file and tags the process.
     pub id: str
     pub name: str
     pub run: str
     pub cwd: str
-    pub ports: Vec<u64> = []
+    pub ports: Vec<Port> = []
     /// Ids, not names.
     pub needs: Vec<str> = []
     pub task: bool = false
     pub confirm: str = ""
+    pub shows: str = ""
+    pub problem: str = ""
+}
+/// The ports known before it starts.
+pub fn Service.fixed(s: Service) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for p in s.ports { if p.number is .Some(n) { out.push(n) } }
+    out
 }
 /// A project's main folder, or one of its `<folder>--<branch>` worktrees.
 pub struct Checkout {
@@ -97,6 +142,8 @@ pub struct Checkout {
     pub root: str
     pub worktree: bool = false
     pub services: Vec<Service> = []
+    /// What is wrong with its config, or empty.
+    pub problem: str = ""
 }
 
 /// The value of `name` in the text of an env file, without quotes.
@@ -131,11 +178,15 @@ pub fn local_port(value: str) -> Option<u64> {
     }
     .None
 }
-priv fn resolve_ports(specs: Vec<str>, env: str) -> Vec<u64> {
-    let ports: Vec<u64> = []
+priv fn resolve_ports(specs: Vec<str>, env: str) -> Vec<Port> {
+    let ports: Vec<Port> = []
+    let seen: Vec<u64> = []
     for spec in specs {
-        let value = if spec.starts_with("$$") { env_value(env,spec[1..spec.len()]) ?? "" } else { spec.clone() }
-        if local_port(value) is .Some(p) { if !ports.contains(p) { ports.push(p) } }
+        let (port,rest) = word(spec)
+        let label = rest.trim()
+        if port == DYNAMIC { ports.push(Port { number: .None, label }); continue }
+        let value = if port.starts_with("$$") { env_value(env,port[1..port.len()]) ?? "" } else { port }
+        if local_port(value) is .Some(p) { if !seen.contains(p) { seen.push(p); ports.push(Port { number: .Some(p), label }) } }
     }
     ports
 }
@@ -160,9 +211,51 @@ pub fn checkout_of(spec: ProjectSpec, root: str, env: str) -> Checkout {
             needs: ["$folder.$n" for n in s.needs]
             task: s.task
             confirm: s.confirm.clone()
+            shows: s.shows.clone()
+            problem: s.problem.clone()
         })
     }
-    Checkout { label, folder, root: root.clone(), worktree, services }
+    Checkout { label, folder, root: root.clone(), worktree, services, problem: spec.problem.clone() }
+}
+/// The command behind `name` in the text of a package.json.
+pub fn script_in(package: str, name: str) -> Option<str> {
+    try { std.json.Cursor.new(package).field("scripts")?.opt_str(name)? } catch { std.json.Bad { .. } => .None }
+}
+/// The package manager whose lockfile is in one of `folders`, nearest first.
+priv fn manager(folders: Vec<str>) -> str needs { std.sys.Fs } {
+    for folder in folders {
+        for (file,name) in [("pnpm-lock.yaml","pnpm"),("package-lock.json","npm"),("yarn.lock","yarn"),("bun.lock","bun"),("bun.lockb","bun")] {
+            if std.sys.Fs.exists("$folder/$file") ?? false { return name.clone() }
+        }
+    }
+    "npm"
+}
+/// Turns `script` into a command, or says why it can't.
+priv fn find_script(mut s: ServiceSpec, root: str) needs { std.sys.Fs } {
+    if s.script.is_empty() { return }
+    let folder = if s.dir.is_empty() { root.clone() } else { "$root/${s.dir}" }
+    s.run = "${manager([folder.clone(),root.clone()])} run ${s.script}"
+    match script_in(std.sys.Fs.read_text("$folder/package.json") ?? "",s.script) {
+        .Some(command) => s.shows = command.clone()
+        .None => s.problem = "no `${s.script}` script in package.json"
+    }
+}
+/// `spec` as it applies to the checkout at `root`. A worktree from before the
+/// project had a config file uses the main folder's.
+priv fn spec_at(spec: ProjectSpec, root: str) -> ProjectSpec needs { std.sys.Fs } {
+    let out = spec.clone()
+    let found = false
+    for folder in [root.clone(),spec.path.clone()] {
+        let file = "$folder/$PROJECT_FILE"
+        if found || !(std.sys.Fs.exists(file) ?? false) { continue }
+        found = true
+        out.services = try { parse_project(std.sys.Fs.read_text(file) ?? "")? } catch {
+            BadConfig { msg } => { out.problem = msg; [] }
+        }
+    }
+    if out.services.is_empty() && out.problem.is_empty() { out.problem = "Nothing to run: add a $PROJECT_FILE" }
+    for i in 0..out.services.len() { find_script(mut out.services[i],root) }
+    out
 }
 /// Every configured folder that exists, each followed by its worktrees.
 pub fn discover(config: Config) -> Vec<Checkout> needs { std.sys.Fs } {
@@ -175,6 +268,7 @@ pub fn discover(config: Config) -> Vec<Checkout> needs { std.sys.Fs } {
         for entry in std.sys.Fs.list(parent) ?? [] {
             if entry.name.starts_with(prefix) && entry.kind == .Dir { roots.push("$parent/${entry.name}") }
         }
+        roots.sort()
         for root in roots {
             let env = ""
             // Later files win, as they do in Vite and Next.
@@ -182,7 +276,7 @@ pub fn discover(config: Config) -> Vec<Checkout> needs { std.sys.Fs } {
                 env.push(std.sys.Fs.read_text("$root/$file") ?? "")
                 env.push("\n")
             }
-            out.push(checkout_of(spec,root,env))
+            out.push(checkout_of(spec_at(spec,root),root,env))
         }
     }
     out
